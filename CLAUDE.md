@@ -110,6 +110,7 @@ Put new logic in `SimWorkflow.py`, or in `LtSimConfiguration` / `ResultPlotting`
   - It converts `skip_branches` to the format each function expects: substring `'x3_'` or int `3`.
   - It runs inside `chdir(REPO_ROOT)` so `save_figs` writes to `plots/`.
 - `SimGUI.main()` sets `plt.ion()`, so the `plt.show()` calls inside ResultPlotting open non-blocking windows.
+- Every 2D figure is created with `layout='constrained'`, which re-fits labels, colour bars and outside legends (`loc='outside ...'`) on every resize. Don't call `plt.tight_layout()` or `subplots_adjust`. 3D figures use no layout engine: constrained collapses 3D axes and tight doesn't support them.
 - **To add a plot:** write the function in `ResultPlotting.py` and add a `PlotSpec` to `PLOTS`. Argument names already known to `plot_args()` get proper widgets. Unknown ones fall back to a text field, parsed as a number when possible.
 
 **Results structure.** `StudyResult.meas_res[run_name]` contains:

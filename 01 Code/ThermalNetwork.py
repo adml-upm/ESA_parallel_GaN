@@ -38,7 +38,7 @@ import matplotlib.pyplot as plt
 fitted_response = foster_model(np.array(EPC2305_Zthjc_time), *params)
 
 # Plot the measured data vs the thermal network response
-plt.figure(figsize=(10, 6))
+plt.figure(figsize=(10, 6), layout='constrained')
 plt.plot(EPC2305_Zthjc_time, [k * Zth_j_c_for_denormalization_pcb for k in EPC2305_Zthjc_Znorm], 'o', label='Measured Data', markersize=4)
 plt.plot(EPC2305_Zthjc_time, [k * Zth_j_c_for_denormalization_pcb for k in fitted_response], '-', label='Foster Model Response')
 plt.xscale('log')

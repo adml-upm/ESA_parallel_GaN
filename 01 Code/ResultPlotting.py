@@ -106,7 +106,7 @@ def generate_sweep_plots(params_to_plot, meas_res, explicit_wfms=[], skip_branch
             unit_groups.setdefault(unit_coef, []).append(key)
 
         n_units = len(unit_groups)
-        fig, axes = plt.subplots(n_units, 1, figsize=(10, 3 * n_units), sharex=True)
+        fig, axes = plt.subplots(n_units, 1, figsize=(10, 3 * n_units), sharex=True, layout='constrained')
         if n_units == 1:
             axes = [axes]
 
@@ -128,7 +128,6 @@ def generate_sweep_plots(params_to_plot, meas_res, explicit_wfms=[], skip_branch
         axes[-1].set_xticklabels(x_tick_labels)
         
         plt.suptitle(f'Evolution of Measurements vs {friendly_name(param_to_plot)}')
-        plt.tight_layout(rect=[0, 0.03, 1, 0.95])
 
         if not save_figs:
             plt.show()
@@ -170,7 +169,7 @@ def generate_perturbation_barplots(params_to_plot, meas_res, skip_branches=None,
             if not categories:
                 continue  # nothing to plot
 
-            fig, ax = plt.subplots(figsize=(max(6, len(categories)*1.2), 5))
+            fig, ax = plt.subplots(figsize=(max(6, len(categories)*1.2), 5), layout='constrained')
             bars = ax.bar(categories, percent_variations, color='skyblue', edgecolor='k')
 
             # Annotate base values on top of bars
@@ -187,7 +186,6 @@ def generate_perturbation_barplots(params_to_plot, meas_res, skip_branches=None,
             ax.set_title(f'{friendly_name(param_to_plot)} modified from {base_config[param_to_plot]} -> {config_changes[param_to_plot]}. Shown % Variation vs Base')
             ax.axhline(0, color='gray', linewidth=1)
             plt.xticks(rotation=45, ha='right')
-            plt.tight_layout()
 
             if not save_figs:
                 plt.show()
@@ -236,7 +234,7 @@ def generate_perturbation_heat_map(params_to_plot, meas_res, skip_branches=None,
     print(variation_df.head)
 
     # Plot seaborn heatmap
-    plt.figure(figsize=(0.8 * variation_df.shape[1], 0.4 * variation_df.shape[0]))
+    plt.figure(figsize=(0.8 * variation_df.shape[1], 0.4 * variation_df.shape[0]), layout='constrained')
     sns.heatmap(
         variation_df,
         annot=True, fmt=".2f", cmap="coolwarm", center=0,
@@ -246,7 +244,6 @@ def generate_perturbation_heat_map(params_to_plot, meas_res, skip_branches=None,
     plt.title(f"Sensitivity Heatmap: Percent variation for K_perturbation={str(100*k_perturb)}%")
     plt.ylabel(f"Modified Variable")
     plt.xlabel("Measured Metric")
-    plt.tight_layout()
 
     if not save_figs:
         plt.show()
@@ -302,7 +299,8 @@ def plot_wfm_from_all_runs(meas_res, explicit_wfms=[], skip_branches=None, base_
 
     # Determine subplot layout
     n_cols, n_rows = len(sorted_suffixes), max(len(suffix_groups[suffix]) for suffix in sorted_suffixes)
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols + 1.5, 4 * n_rows), sharex=True, sharey=False)
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols + 1.5, 4 * n_rows), sharex=True, sharey=False,
+                             layout='constrained')
     axes = np.atleast_2d(axes)
 
     # Plot waveforms
@@ -352,12 +350,9 @@ def plot_wfm_from_all_runs(meas_res, explicit_wfms=[], skip_branches=None, base_
             if col >= len(sorted_suffixes) or row >= len(suffix_groups[sorted_suffixes[col]]):
                 axes[row][col].axis('off')
 
-    # Global legend on the right, adjust subplot area to fit
-    # Shrink subplots to make space for legend and suptitle
-    plt.subplots_adjust(right=0.78, top=0.95)  # Reserve space for legend and suptitle
+    # Global legend on the right, outside the subplots (constrained layout makes room for it)
     handles, labels = fig.axes[0].get_legend_handles_labels()
-    # Place legend outside the plot area, centered in the reserved space
-    fig.legend(handles, labels, loc='center left', bbox_to_anchor=(0.80, 0.5), borderaxespad=0.)
+    fig.legend(handles, labels, loc='outside right center')
     
     # Set overall title: What waveforms are being shown?
     unique_keys = set('_'.join(key.split('_')[:-1]) for key in grouped_waveforms.keys())
@@ -368,10 +363,7 @@ def plot_wfm_from_all_runs(meas_res, explicit_wfms=[], skip_branches=None, base_
     num_sims = len(meas_res)  # Nº simulations shown    
     edge_str = f': {edge} edge zoom' if edge else ''
     figure_title = f'{title_wfms} from {num_sims} Simulation{"s" if num_sims != 1 else ""}{edge_str}'
-    fig.suptitle(figure_title, y=0.97)  # Place suptitle just above the subplots
-
-    # Only call tight_layout once, and leave space for legend and suptitle
-    plt.tight_layout(rect=[0, 0, 0.78, 0.95])
+    fig.suptitle(figure_title)
 
     if not save_figs:
         plt.show()
@@ -424,7 +416,8 @@ def generate_multiparam_heat_maps(params_to_plot, meas_res, explicit_wfms=[], sk
         meas_df = df[df['meas'] == meas_name]
         devices = sorted(meas_df['device'].unique(), key=lambda d: int(d[1:]) if d[1:].isdigit() else 0)
         vmin, vmax = meas_df['value'].min(), meas_df['value'].max()
-        fig, axes = plt.subplots(1, len(devices), figsize=(4.5 * len(devices) + 1, 4), squeeze=False)
+        fig, axes = plt.subplots(1, len(devices), figsize=(4.5 * len(devices) + 1, 4), squeeze=False,
+                                 layout='constrained')
         for ax, device in zip(axes[0], devices):
             grid = meas_df[meas_df['device'] == device].pivot_table(index='y', columns='x', values='value')
             grid = grid.sort_index(ascending=False)  # largest y value on top
@@ -434,9 +427,9 @@ def generate_multiparam_heat_maps(params_to_plot, meas_res, explicit_wfms=[], sk
                         yticklabels=[short_eng(v) for v in grid.index],
                         cbar=device == devices[-1])
             ax.set(title=f'{device}_{meas_name}', xlabel=friendly_name(p_x), ylabel=friendly_name(p_y))
+            ax.tick_params(axis='y', labelrotation=0)  # seaborn turns crowded labels vertical, overlapping them
             ax.format_coord = _heat_map_coord_formatter(grid, friendly_name(p_x), friendly_name(p_y))
         fig.suptitle(f'{meas_name} over {friendly_name(p_x)} x {friendly_name(p_y)}')
-        plt.tight_layout()
 
         if not save_figs:
             plt.show()
@@ -617,7 +610,7 @@ def plot_wfm_2param_3d(params_to_plot, meas_res, explicit_wfms=[], skip_branches
     n_cols = int(np.ceil(np.sqrt(len(devices))))  # near-square grid: 3D panels need the room
     n_rows = -(-len(devices) // n_cols)
     for wfm_type in wfm_types:
-        # No constrained layout: it collapses 3D axes
+        # No layout engine: constrained collapses 3D axes and tight doesn't support them
         fig, axes = plt.subplots(n_rows, n_cols, figsize=(6.5 * n_cols + 1.5, 5.5 * n_rows), squeeze=False,
                                  subplot_kw={'projection': '3d'})
         for ax in axes.flat[len(devices):]:
