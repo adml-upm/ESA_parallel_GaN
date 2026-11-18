@@ -25,7 +25,7 @@ SIM_TYPE_LABELS = {
     '2-param sweep (all combinations)': 'multiparam',
 }
 POLL_MS = 200
-STOPPING_NOTE = "   Stopping: waiting for running simulations..."
+STOPPING_NOTE = "Stopping: waiting for running simulations..."
 
 
 class ScrollableFrame(ttk.Frame):
@@ -69,7 +69,10 @@ class SimGUI:
         self.study_rows = []             # list of dicts of row widgets/vars
         self.node_names = []
         self.elapsed_var = tk.StringVar(value="Elapsed: 0.0 s")
-        self.progress_var = tk.StringVar(value="Completed: 0 / 0   Pending: 0   Failed: 0")
+        self.progress_var = tk.StringVar(value="Completed: 0 / 0   Pending: 0")
+        self.failed_var = tk.StringVar(value="Failed: 0")
+        self.run_note_var = tk.StringVar(value="")    # stopping / stopped early
+        self.timeout_var = tk.StringVar(value=f"{W.SIM_TIMEOUT_S:g}")
         self.result = None
         self.plot_arg_widgets = {}
         self.plot_status_var = tk.StringVar(value="")
@@ -379,14 +382,26 @@ class SimGUI:
     def create_run_section(self):
         frame = ttk.LabelFrame(self.sim_tab, text="5) Run", padding=8)
         frame.pack(fill=tk.X, padx=6, pady=6)
-        self.run_button = ttk.Button(frame, text="Run", width=14, command=self.start_run)
-        self.run_button.pack(side=tk.LEFT)
-        self.stop_button = ttk.Button(frame, text="Stop", width=10, command=self.stop_run, state=tk.DISABLED)
-        self.stop_button.pack(side=tk.LEFT, padx=(6, 0))
+        controls = ttk.Frame(frame)
+        controls.pack(side=tk.LEFT, anchor=tk.N)
+        self.run_button = ttk.Button(controls, text="Run", width=14, command=self.start_run)
+        self.run_button.grid(row=0, column=0)
+        self.stop_button = ttk.Button(controls, text="Stop", width=10, command=self.stop_run, state=tk.DISABLED)
+        self.stop_button.grid(row=0, column=1, padx=(6, 0))
+        timeout_row = ttk.Frame(controls)
+        timeout_row.grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
+        ttk.Label(timeout_row, text="Indiv. sim. Timeout [s]").pack(side=tk.LEFT)
+        ttk.Entry(timeout_row, textvariable=self.timeout_var, width=8).pack(side=tk.LEFT, padx=(6, 0))
+
         status = ttk.Frame(frame)
         status.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(12, 0))
         ttk.Label(status, textvariable=self.elapsed_var).pack(anchor=tk.W)
-        ttk.Label(status, textvariable=self.progress_var).pack(anchor=tk.W)
+        counts = ttk.Frame(status)
+        counts.pack(anchor=tk.W)
+        ttk.Label(counts, textvariable=self.progress_var).pack(side=tk.LEFT)
+        self.failed_label = ttk.Label(counts, textvariable=self.failed_var)
+        self.failed_label.pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Label(counts, textvariable=self.run_note_var).pack(side=tk.LEFT, padx=(12, 0))
         self.progress_bar = ttk.Progressbar(status, mode="determinate")
         self.progress_bar.pack(fill=tk.X, pady=(2, 0))
 
@@ -397,6 +412,7 @@ class SimGUI:
             base_config = self._read_config_fields()
             W.validate_base_config(base_config)
             study = W.build_study(self._sim_type(), self._read_study_rows(), self.k_perturb_var.get())
+            timeout_s = W.parse_timeout(self.timeout_var.get())
         except ValueError as exc:
             messagebox.showerror("Invalid input", str(exc))
             return
@@ -412,21 +428,21 @@ class SimGUI:
         self._update_progress(0, 0, 0)
         self._worker = threading.Thread(target=self._run_worker, daemon=True,
                                         args=(self.sim_path_var.get(), base_config, traces, study,
-                                              self._stop_event))
+                                              self._stop_event, timeout_s))
         self._worker.start()
         self.root.after(POLL_MS, self._poll_worker)
 
     def stop_run(self):
         self._stop_event.set()
         self.stop_button.configure(state=tk.DISABLED)
-        self.progress_var.set(self.progress_var.get() + STOPPING_NOTE)
+        self.run_note_var.set(STOPPING_NOTE)
 
-    def _run_worker(self, sim_path, base_config, traces, study, stop_event):
+    def _run_worker(self, sim_path, base_config, traces, study, stop_event, timeout_s):
         """Runs in the worker thread: only talks to the GUI through the queue."""
         try:
             result = W.run_study(sim_path, base_config, traces, study,
                                  on_progress=lambda c, f, t: self._msg_queue.put(('progress', c, f, t)),
-                                 stop_event=stop_event)
+                                 stop_event=stop_event, timeout_s=timeout_s)
             self._msg_queue.put(('done', result))
         except Exception:
             self._msg_queue.put(('error', traceback.format_exc()))
@@ -453,15 +469,17 @@ class SimGUI:
             self.root.after(POLL_MS, self._poll_worker)
 
     def _update_progress(self, completed, failed, total):
-        text = f"Completed: {completed} / {total}   Pending: {total - completed}   Failed: {failed}"
-        self.progress_var.set(text + (STOPPING_NOTE if self._stop_event.is_set() else ""))
+        self.progress_var.set(f"Completed: {completed} / {total}   Pending: {total - completed}")
+        self.failed_var.set(f"Failed: {failed}")
+        self.failed_label.configure(foreground="red" if failed else "")
+        self.run_note_var.set(STOPPING_NOTE if self._stop_event.is_set() else "")
         self.progress_bar.configure(maximum=max(total, 1), value=completed)
 
     def _on_run_done(self, result):
         self._stop_event.clear()
         self._update_progress(result.ok + result.failed, result.failed, result.total)
         if result.stopped:
-            self.progress_var.set(self.progress_var.get() + "   (stopped early)")
+            self.run_note_var.set("(stopped early)")
         if not result.meas_res:
             messagebox.showwarning("No results", "No simulation produced results. Check the logs in temp/.")
             return

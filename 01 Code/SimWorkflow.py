@@ -42,7 +42,7 @@ TOTAL_DRAWN_DEVICES = 10  # HEMT branches drawn in ParGan_V4.asc
 # Each LTspice run uses every CPU thread, so too many parallel runs thrash and hit SIM_TIMEOUT_S.
 # Measured on 32 threads (10x10 grid): 16 parallel 67 s (longest run 20-39 s), 8 parallel 75 s (longest 5.5 s).
 PARALLEL_SIMS = max(1, (os.cpu_count() or 4) // 4)
-SIM_TIMEOUT_S = 30
+SIM_TIMEOUT_S = 30  # default per-run timeout; the GUI can override it per study
 
 # Traces inside each hemt_cell instance X{i}; not visible as FLAGs in the top-level .asc
 HEMT_CELL_TRACES = ('I(X{i}:L_drain)', 'V(X{i}:hemt_s_nols)')
@@ -322,21 +322,33 @@ def _configure(sim_config: LtSimConfiguration, study: Study):
             sim_config.add_param_perturbation(param, perturb_abs=amount)
 
 
+def parse_timeout(text: str) -> float:
+    """Per-run timeout in seconds from a GUI entry (engineering notation allowed)."""
+    try:
+        timeout = float(scan_eng(text.strip()))
+    except (ValueError, TypeError):
+        raise ValueError(f"Timeout '{text}' is not a number")
+    if timeout <= 0:
+        raise ValueError("Timeout must be greater than 0 s")
+    return timeout
+
+
 def run_study(sim_path, base_config: dict, traces: list[str], study: Study,
-              on_progress=None, stop_event: threading.Event | None = None) -> StudyResult:
+              on_progress=None, stop_event: threading.Event | None = None,
+              timeout_s: float = SIM_TIMEOUT_S) -> StudyResult:
     """Run the whole batch (blocking; call from a worker thread).
     on_progress(completed, failed, total) is called from this thread.
     Setting stop_event stops launching new runs; runs already started finish (each is capped at
-    SIM_TIMEOUT_S) and the result holds what completed."""
+    timeout_s) and the result holds what completed."""
     # Custom symbols/subcircuits (gate_cell_V1, hemt_cell_V2, ...) live in 00 ComonLibs, not next to the .asc
     if str(LIB_DIR) not in AscEditor.custom_lib_paths:
         AscEditor.set_custom_library_paths(*AscEditor.custom_lib_paths, str(LIB_DIR))
     # Same working directory as ParallelGaN_script.py (changes the process CWD while running)
     with contextlib.chdir(REPO_ROOT):
-        return _run_study(sim_path, base_config, traces, study, on_progress, stop_event)
+        return _run_study(sim_path, base_config, traces, study, on_progress, stop_event, timeout_s)
 
 
-def _run_study(sim_path, base_config, traces, study, on_progress, stop_event) -> StudyResult:
+def _run_study(sim_path, base_config, traces, study, on_progress, stop_event, timeout_s) -> StudyResult:
     validate_base_config(base_config)
     if not traces:
         raise ValueError("Select at least one node to save")
@@ -357,7 +369,7 @@ def _run_study(sim_path, base_config, traces, study, on_progress, stop_event) ->
 
     netlist = AscEditor(str(sim_path))
     runner = SimRunner(output_folder=str(OUTPUT_DIR), simulator=None,
-                       parallel_sims=PARALLEL_SIMS, timeout=SIM_TIMEOUT_S)
+                       parallel_sims=PARALLEL_SIMS, timeout=timeout_s)
     wfms_to_save = {t: t for t in traces}
     meas_res = {}
     _report()
@@ -520,6 +532,8 @@ def plot_args(result: StudyResult, plot_name: str) -> list[PlotArg]:
             args.append(PlotArg(name, 'bool', False, help="Exchange the roles of the two swept parameters"))
         elif name == 'save_figs':
             args.append(PlotArg(name, 'bool', False, help="Save PNGs to plots/ instead of opening windows"))
+        elif name == 'delta_to_base':
+            args.append(PlotArg(name, 'bool', False, help="Show each value minus the base (nominal) run"))
         elif name == 'fill':
             args.append(PlotArg(name, 'bool', param.default, help="Shade translucent ribbons under the curves"))
         elif name == 'k_perturb':

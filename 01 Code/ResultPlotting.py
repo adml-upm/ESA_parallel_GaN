@@ -387,13 +387,18 @@ def _heat_map_coord_formatter(grid, x_label, y_label):
     return format_coord
 
 def generate_multiparam_heat_maps(params_to_plot, meas_res, explicit_wfms=[], skip_branches=None,
-                                  swap_axes=False, save_figs=True):
+                                  swap_axes=False, delta_to_base=False, save_figs=True):
     """2-param sweep: one figure per measurement, with one heat map per device over the grid of the
     two swept parameters (first one on x, unless swap_axes). The devices of a figure share the colour
-    scale so they can be compared."""
+    scale so they can be compared. delta_to_base subtracts each device's base (nominal) run value, shown
+    on a diverging scale centred on 0."""
     if len(params_to_plot) != 2:
         raise ValueError("Select exactly two swept parameters in params_to_plot")
     p_x, p_y = reversed(params_to_plot) if swap_axes else params_to_plot
+
+    base_meas = next((e.get('meas results', {}) for e in meas_res.values() if not e.get('config_changes')), None)
+    if delta_to_base and base_meas is None:
+        raise ValueError("delta_to_base needs the base run, which is not in the results")
 
     rows = []
     for entry in meas_res.values():
@@ -406,6 +411,8 @@ def generate_multiparam_heat_maps(params_to_plot, meas_res, explicit_wfms=[], sk
                 continue
             if explicit_wfms and meas_name not in explicit_wfms:
                 continue
+            if delta_to_base:
+                meas_val -= base_meas.get(meas_key, np.nan)
             rows.append({'device': device, 'meas': meas_name, 'x': config_changes[p_x],
                          'y': config_changes[p_y], 'value': meas_val})
     if not rows:
@@ -416,27 +423,33 @@ def generate_multiparam_heat_maps(params_to_plot, meas_res, explicit_wfms=[], sk
         meas_df = df[df['meas'] == meas_name]
         devices = sorted(meas_df['device'].unique(), key=lambda d: int(d[1:]) if d[1:].isdigit() else 0)
         vmin, vmax = meas_df['value'].min(), meas_df['value'].max()
+        if delta_to_base:  # symmetric limits so 0 (= base) sits in the middle of the diverging map
+            vmax = max(abs(vmin), abs(vmax)) or 1.0
+            vmin = -vmax
+        prefix = 'Δ' if delta_to_base else ''
         fig, axes = plt.subplots(1, len(devices), figsize=(4.5 * len(devices) + 1, 4), squeeze=False,
                                  layout='constrained')
         for ax, device in zip(axes[0], devices):
             grid = meas_df[meas_df['device'] == device].pivot_table(index='y', columns='x', values='value')
             grid = grid.sort_index(ascending=False)  # largest y value on top
             annot = grid.map(lambda v: '' if pd.isna(v) else short_eng(v)) if grid.size <= 64 else False
-            sns.heatmap(grid, ax=ax, vmin=vmin, vmax=vmax, cmap='viridis', annot=annot, fmt='',
+            sns.heatmap(grid, ax=ax, vmin=vmin, vmax=vmax, cmap='RdBu_r' if delta_to_base else 'viridis',
+                        annot=annot, fmt='',
                         xticklabels=[short_eng(v) for v in grid.columns],
                         yticklabels=[short_eng(v) for v in grid.index],
                         cbar=device == devices[-1])
-            ax.set(title=f'{device}_{meas_name}', xlabel=friendly_name(p_x), ylabel=friendly_name(p_y))
+            ax.set(title=f'{prefix}{device}_{meas_name}', xlabel=friendly_name(p_x), ylabel=friendly_name(p_y))
             ax.tick_params(axis='y', labelrotation=0)  # seaborn turns crowded labels vertical, overlapping them
             ax.format_coord = _heat_map_coord_formatter(grid, friendly_name(p_x), friendly_name(p_y))
-        fig.suptitle(f'{meas_name} over {friendly_name(p_x)} x {friendly_name(p_y)}')
+        fig.suptitle(f'{prefix}{meas_name}{" vs base run" if delta_to_base else ""} over '
+                     f'{friendly_name(p_x)} x {friendly_name(p_y)}')
 
         if not save_figs:
             plt.show()
         else:
             output_folder = './plots'
             os.makedirs(output_folder, exist_ok=True)
-            plot_path = os.path.join(output_folder, f'multiparam_{meas_name}_{p_x}_vs_{p_y}.png')
+            plot_path = os.path.join(output_folder, f'multiparam_{"delta_" if delta_to_base else ""}{meas_name}_{p_x}_vs_{p_y}.png')
             plt.savefig(plot_path)
             plt.close()
 
