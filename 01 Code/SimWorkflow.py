@@ -534,6 +534,8 @@ def plot_args(result: StudyResult, plot_name: str) -> list[PlotArg]:
             args.append(PlotArg(name, 'bool', False, help="Save PNGs to plots/ instead of opening windows"))
         elif name == 'delta_to_base':
             args.append(PlotArg(name, 'bool', False, help="Show each value minus the base (nominal) run"))
+        elif name == 'delta_percent':
+            args.append(PlotArg(name, 'bool', False, help="Show the difference as % of the base run (base = 0%)"))
         elif name == 'fill':
             args.append(PlotArg(name, 'bool', param.default, help="Shade translucent ribbons under the curves"))
         elif name == 'k_perturb':
