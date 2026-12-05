@@ -17,6 +17,8 @@ The folders are numbered and contain spaces, so always quote paths:
 | `05 Oscilloscope Waveform Extractor/` | Grabs waveforms from an R&S MXO44 scope over LAN (RsInstrument) and saves them as CSV/NPZ |
 | `temp/`, `plots/` | Generated outputs (gitignored) |
 
+`README.md` is the user-facing guide (setup, the simulated circuit, parameter meanings, how to use each tool). Keep it in step when you change user-visible behaviour.
+
 There are no tests and no build system for the Python code. `requirements.txt` at the repo root lists the packages. Python ≥3.12 is assumed: the code uses nested f-string quotes and `X | None` hints. Dependencies: `PyLTSpice`, `spicelib`, `numpy`, `scipy`, `pandas`, `matplotlib`, `seaborn`, `pyserial`, `RsInstrument`. You also need LTspice installed (Windows).
 
 ## Running things
@@ -40,6 +42,14 @@ python "01 Code/ThermalNetwork.py"
 
 You build and flash the firmware in **STM32CubeIDE** (`Micro_buck.ioc`, `Micro_buck Debug.launch`). The `Debug/` build output (`.o`, `.elf`, `.map`, makefiles) is committed. Don't edit those files by hand.
 
+## Simulated circuit (`ParGan_V4.asc`)
+
+- Clamped inductive switching cell: `V_DC` (through `Rin`, 1 µΩ) feeds a constant current source `I_DC` (the inductor), which freewheels through the ideal diode `RecirDiode` (`.model ID D(Ron=1, Roff=1G, Vfwd=0)`). There is no high-side GaN: the N paralleled devices are the only switches.
+- Branch *i*: `X{i}` = `hemt_cell_V2` (R/L drain, R/L source, `L_common_source`, EPC model `U1` with `Value={dev}`, `Temp={Q_Tj}`), `XG{i}` = `gate_cell_V1` (`Rdriver`, `Rg_ext`, `Lg_minusLcommonsrc`), `Vgdrv{i}` (pulse driver), `R{i}` (`R_pcb_branch_i`), `R_{i-1}{i}` (drain-bus link, drawn as 0 Ω), and `XT{i}` = `ThermalNetwork_EPC2305` fed by the loss source `B{i}`.
+- **The thermal network is output-only.** `V(Tj{i})` is computed from the loss through the Foster network on top of a fixed 50 °C case reference (`Tcase_ref1` + `Rth_case{i}`). It is not fed back into the device model, whose temperature is the static `Q_Tj_i`. There is no electro-thermal coupling.
+- The `.param` lines and the `B{i}` / `Vgdrv{i}` values drawn in the `.asc` are placeholders: `update_netlist_params` overwrites all of them before each run.
+- `ThermalNetwork_EPC2305.asc` holds the `R{k}_th` / `C{k}_th` params as text, pasted from `ThermalNetwork.py`'s output. Known issue: `foster_model` fits `c` as a **time constant** τ, but the script prints `C = τ · Zth` instead of `C = τ / R`, so the LTspice stages don't have the fitted time constants. Fix both the script and the pasted params together if you touch this.
+
 ## Simulation pipeline (`01 Code`)
 
 The scripts are configured by editing them, not through a CLI. `ParallelGaN_script.py` is a thin driver over `SimWorkflow` (settings at the top: base config JSON, `SIM_TYPE`, `SWEEPS`, `PERTURBATIONS`). The flow, implemented in `SimWorkflow.run_study`:
@@ -56,7 +66,9 @@ The scripts are configured by editing them, not through a CLI. `ParallelGaN_scri
 - **Per-device model variants:** when an EPC model parameter of device *i* changes, the device is renamed `EPC2305_<i>`. `reset_and_trim_netlist` then writes a modified `.subckt` copy to `temp/<asc stem>_<sim_index>_EPC2305_<i>.lib` and adds a `.lib` line to the netlist. The source library `02 Simulations/00 ComonLibs/EPCGaNLibrary.lib` is never modified on this path. (`generate_modif_lib`, which rewrites the library in place after a marker comment, is legacy and its call is commented out.)
 - **Netlist trimming:** the schematic `ParGan_V4.asc` draws `TOTAL_DRAWN_DEVICES = 10` branches. Branches `N_devices+1..10` are removed by component name (`X{i}`, `XG{i}`, `Vgdrv{i}`, `R{i}`, `R_{i-1}{i}`). If you rename components in the `.asc`, this code must change with them.
 - `update_netlist_params` sets `.tran` (2 switching periods) and writes every config key as `.param`. It also rebuilds each gate driver `PULSE(...)` source and each loss behavioural source `B{i}`.
-- `introduce_meas_commands` adds the per-device `.meas` lines: `X{i}_E_on`, `_E_off`, `_vds_pk`, `_vgs_pk`, `_rms_i`, `_MaxTj_on/off` and `_cond_ratio`. Plotting code finds results by these names. LTspice reports them in lowercase (`x1_e_on`).
+- `introduce_meas_commands` adds the per-device `.meas` lines: `X{i}_E_on`, `_E_off`, `_vds_pk`, `_vgs_pk`, `_rms_i`, `_MaxTj_on/off` and `_cond_ratio` (= `rms_i / (I_DC/N_devices)`). Plotting code finds results by these names. LTspice reports them in lowercase (`x1_e_on`).
+  - All windows sit in the **second** switching period (from `T_sw`). Loss integration windows are `min(500 ns, 2.5 % of T_on)` long, Tj windows 0.5 µs.
+  - **Gotcha:** `X{i}_rms_i` uses fixed trigger delays (`TD=10u` on the current rise, `TD=15u` on the `V(D,S)` rise). They assume `T_sw = 10 µs` and `D_on = 0.5`. Sweeping `T_sw_i` or `D_on_i` far from that breaks `rms_i` and `cond_ratio`; derive the delays from `T_sw`/`T_on` if you need those studies.
 - `define_selective_saving` writes the `.save` lines and **always adds `meas_required_traces()`**. When `.save` is present, LTspice keeps only the saved quantities. It aborts the transient ("Current not found") if a `.meas` uses an unsaved one. If you add or change a `.meas` expression, add its traces to `meas_required_traces()`.
 - Node and current names such as `V(G{i})`, `I(X{i}:L_drain)`, `X{i}:hemt_s_noLs`, `xg{i}:Lg_minusLcommonsrc` and `V(Tj{i})` are tied to the hierarchy in `hemt_cell_V*.asc` / `gate_cell_V1.asc` / `ThermalNetwork_EPC2305.asc` in `00 ComonLibs`.
 
@@ -132,11 +144,18 @@ Failed runs are dropped.
 
 ## Other analysis scripts
 
-`GanLossEstimation.py` is a standalone analytical loss model (`GaNDevice`, datasheet polynomial fits) for EPC2305. `sim_runner_asc_example.py` is a PyLTSpice usage example built on `02 Simulations/01 Examples/Batch_Test.asc`.
+- `GanLossEstimation.py` is a standalone analytical loss model (`GaNDevice`, datasheet polynomial fits) for EPC2305. `calculate_switching_losses(Isw_on, Isw_off, V_sw, f_sw, t_deadtime, analysis_type)` returns `(P_total, P_on, P_off, P_gate, P_sd, P_coss)`; `calculate_conduction_losses(I_rms)` returns `I_rms² · Rds_on(T_j)`. Its `__main__` plots stacked losses vs current at 100 V / 100 kHz / 5 ns deadtime. The reverse-conduction loss uses a simplified `0.75 · t_deadtime` estimate (the detailed one is computed and then overwritten, because it went negative).
+- `ThermalNetwork.py` is a script with no functions to import: it runs the fit at import time and shows a plot. See the known issue under *Simulated circuit*.
+- `sim_runner_asc_example.py` is a PyLTSpice usage example built on `02 Simulations/01 Examples/Batch_Test.asc`. Run it from the repo root (relative paths).
 
 ## STM32 firmware ↔ GUI protocol
 
-The MCU is an STM32G474RE (Nucleo) on a 170 MHz clock. TIM1 CH3/CH3N generates complementary PWM with hardware deadtime. ADC2 (Iin on PA5, Io on PA6) and ADC5 (Vin on PA8, Vout on PA9) run in DMA mode. USART2 runs at 115200 baud.
+The MCU is an STM32G474RE (Nucleo) on a 170 MHz clock. TIM1 CH3/CH3N (PA10/PB9) generates complementary PWM with hardware deadtime. ADC2 (Iin on PA5, Io on PA6) and ADC5 (Vin on PA8, Vout on PA9) run in circular DMA mode. USART2 (PA2/PA3, the ST-LINK virtual COM port) runs at 115200 baud.
+
+- Everything runs from the `while(1)` super-loop in `main.c`: poll UART bytes non-blockingly (`UART_CheckForIncomingCommands`), convert the latest DMA samples, send telemetry every 100 ms. No interrupts or RTOS in user code.
+- Power-up state: PWM outputs **off** (`PWM_SetOutputState(0)`). TIM1 defaults from CubeMX: ARR 1699 (100 kHz), CCR3 850 (50 %), DTG 9 (≈53 ns).
+- `PWM_SetFrequency` keeps the duty ratio and clamps ARR to 16 bit, so the lowest frequency is ≈2.6 kHz. `PWM:FREQ:0` is ignored.
+- `mode_bo_active` / `mode_dpt_periodic` are set by `MODE:` commands but nothing reads them yet. `BO:ENABLE:1` starts the PWM in any mode, and `MODE:DPT:…` does **not** stop a running PWM (only `MODE:BO` does).
 
 Only edit inside the `/* USER CODE BEGIN … */ … /* USER CODE END … */` blocks of CubeMX-generated files. CubeMX regenerates everything else from the `.ioc`.
 
@@ -146,8 +165,23 @@ Only edit inside the `/* USER CODE BEGIN … */ … /* USER CODE END … */` blo
   - `BO:ENABLE:<0|1>`, `MODE:BO:…`, `MODE:DPT:<periodic|single_shot>`
   - `DPT:SINGLE_SHOT`, `DPT:SET;key=val;…`. These are parsed but are **still TODO stubs**: DPT operation isn't implemented yet.
 - Known mismatches to watch for:
-  - The GUI sends `BO:SET;…` and `MODE:DPT:active`, which the firmware doesn't handle.
-  - The firmware RX buffer is `CMD_BUFFER_SIZE 64`. A long `DPT:SET;…` line overflows it and is silently dropped.
+  - The GUI sends `MODE:DPT:active` (on selecting DPT and on every periodic/single-shot change). The firmware switches to DPT mode but ignores `active`, so `mode_dpt_periodic` never changes this way. The real mode only travels in `DPT:SET;mode=…`, which is a stub.
+  - `ESA_ParGan_GUI.send_BO_settings` builds a `BO:SET;…` line that the firmware doesn't handle, but nothing calls it. Buck settings go out as the individual `PWM:*` commands.
+  - The firmware RX buffer is `CMD_BUFFER_SIZE 64`. A full `DPT:SET;…` line is longer than 63 characters: on overflow the index resets, and the tail of the line is then parsed as a command and ignored. In effect the line is dropped.
+
+## PC GUI (`03 PC GUI`)
+
+- `serial_comm.SerialManager` owns the port and a daemon RX thread. Callbacks (`on_telemetry`, `on_status`, `on_raw_line`) are called **from that thread**; `ESA_ParGan_GUI` forwards them to Tk with `root.after(0, …)`. Keep that pattern for any new callback.
+- `_parse_telemetry_line` matches `Vin|Vo|Iin|Io: <number><unit>` pairs with a regex, so the field order doesn't matter. Power and efficiency are only computed when all four scaled values are present.
+- The GUI has two exclusive sections chosen by radio button (`selected_part`: 2 = DPT, 3 = buck). The unselected one is greyed out. Inputs are validated in the GUI before sending (duty 0–100, frequency > 0, deadtime ≥ 0).
+- The DPT timing labels show `int(T_us · 170)` ticks at 170 MHz. The firmware doesn't implement those timings yet, so keep the two in step when it does.
+
+## Scope waveform grabber (`05 Oscilloscope Waveform Extractor`)
+
+- `RSMXO44_wfm_acquirer.py` calls `_run_gui()` at module level (no `__main__` guard), so importing it opens the window. `acquire_scope_waveforms` and `save_waveforms` are usable on their own if you add the guard.
+- Sequence: `FORM ASC`, manual record length (`RECORD_LENGTH`), channels on, `ACQuire:TYPE AVER` with count 128, `RUN`, wait `AVERAGE_WAIT_SECONDS`, `STOP`, read `CHANnel<n>:WAV1:DATA?` per channel, then restore `SAMP` + `RUN` in a `finally`. The time axis is rebuilt from `ACQuire:SRATe?` and `TIMebase:HORizontal:POSition?`; all traces are trimmed to the shortest length.
+- It always acquires C1–C4; the GUI labels only rename them. Two channels with the same label overwrite each other in the saved file.
+- Output goes to `SavedWfms/<YYYY-MM-DD>/` next to the script, which is **not** gitignored. Don't commit captures by accident.
 
 ## Conventions
 
