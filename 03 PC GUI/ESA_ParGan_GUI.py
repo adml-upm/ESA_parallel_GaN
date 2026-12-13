@@ -6,6 +6,11 @@ from tkinter.scrolledtext import ScrolledText
 
 from serial_comm import SerialManager
 
+# Firmware limits (main.c): the deadtime is clamped to 32 timer ticks, and a command line
+# longer than CMD_BUFFER_SIZE - 1 characters is lost.
+MAX_DEADTIME_TICKS = 32
+MAX_COMMAND_LENGTH = 63
+
 
 class STM32GUI:
     def __init__(self, root):
@@ -503,7 +508,7 @@ class STM32GUI:
     def _on_DPT_section_selected(self):
         """Callback when DPT_section radio button is selected"""
         self._on_part_selection_change()
-        self._send_serial_command("MODE:DPT:active")
+        self._send_serial_command(f"MODE:DPT:{self.DPT_section_mode.get()}")
     
     def _on_BO_section_selected(self):
         """Callback when BO_section radio button is selected"""
@@ -614,11 +619,13 @@ class STM32GUI:
         except ValueError:
             return "Invalid value"
 
-        if requested_ns < 0.0:
+        if not math.isfinite(requested_ns) or requested_ns < 0.0:
             return "Invalid value"
 
         timer_clk_hz = 170e6
-        ticks = int(math.ceil(requested_ns * timer_clk_hz * 1e-9))
+        # Show what the STM32 will do: it receives whole ns and clamps the tick count.
+        ticks = int(math.ceil(int(requested_ns) * timer_clk_hz * 1e-9))
+        ticks = min(ticks, MAX_DEADTIME_TICKS)
         resulting_ns = (ticks / timer_clk_hz) * 1e9
         return f"Deadtime: {ticks} CLK_cycles / {resulting_ns:.1f}ns"
 
@@ -698,7 +705,7 @@ class STM32GUI:
     
     def DPT_mode_change_callback(self):
         """Switch MCU to DPT mode and push detailed DPT settings."""
-        self._send_serial_command("MODE:DPT:active")
+        self._send_serial_command(f"MODE:DPT:{self.DPT_section_mode.get()}")
         self.send_DPT_settings()
     
     def BO_mode_change_callback(self):
@@ -724,7 +731,7 @@ class STM32GUI:
             messagebox.showwarning("Invalid Duty", "Duty must be a numeric value between 0 and 100.")
             return
 
-        if duty_value < 0.0 or duty_value > 100.0:
+        if not 0.0 <= duty_value <= 100.0:  # also rejects nan
             messagebox.showwarning("Invalid Duty", "Duty must be between 0 and 100.")
             return
 
@@ -739,8 +746,8 @@ class STM32GUI:
             messagebox.showwarning("Invalid Frequency", "Switching frequency must be numeric (kHz).")
             return
 
-        if freq_khz <= 0.0:
-            messagebox.showwarning("Invalid Frequency", "Switching frequency must be greater than 0.")
+        if not math.isfinite(freq_khz) or round(freq_khz * 1000.0) < 1:
+            messagebox.showwarning("Invalid Frequency", "Switching frequency must be at least 1 Hz.")
             return
 
         freq_hz = int(round(freq_khz * 1000.0))
@@ -750,16 +757,17 @@ class STM32GUI:
         """Send PWM deadtime command in ns: PWM:DT:<ns>."""
         deadtime_text = self.BO_section_inputs["t dt on (ns)"][0].get().strip()
         try:
-            deadtime_ns = int(float(deadtime_text))
+            deadtime_ns = float(deadtime_text)
         except ValueError:
             messagebox.showwarning("Invalid Deadtime", "Deadtime must be numeric (ns).")
             return
 
-        if deadtime_ns < 0:
+        # Checked before truncating to whole ns, so that -0.5 is not sent as 0.
+        if not math.isfinite(deadtime_ns) or deadtime_ns < 0:
             messagebox.showwarning("Invalid Deadtime", "Deadtime must be >= 0 ns.")
             return
 
-        self._send_serial_command(f"PWM:DT:{deadtime_ns}")
+        self._send_serial_command(f"PWM:DT:{int(deadtime_ns)}")
 
     def on_data_received(self, telemetry):
         """Update display fields with data received from STM32.
@@ -791,8 +799,7 @@ class STM32GUI:
         ton2_text = _num_or_zero(inputs.get('turn on time 2 (us)', ''))
         period_ms_text = _num_or_zero(period_ms)
 
-        parts = [
-            "DPT:SET",
+        fields = [
             f"ton1_us={ton1_text}",
             f"toff_us={toff_text}",
             f"ton2_us={ton2_text}",
@@ -800,7 +807,18 @@ class STM32GUI:
             f"period_ms={period_ms_text}",
             f"periodic_enable={periodic_enabled}",
         ]
-        self._send_serial_command(";".join(parts))
+
+        # All fields don't fit in one firmware line, so send as many DPT:SET lines as needed.
+        commands = ["DPT:SET"]
+        for field in fields:
+            if len(commands[-1]) + 1 + len(field) > MAX_COMMAND_LENGTH and commands[-1] != "DPT:SET":
+                commands.append("DPT:SET")
+            commands[-1] += ";" + field
+        if any(len(command) > MAX_COMMAND_LENGTH for command in commands):
+            messagebox.showwarning("Invalid DPT Settings", "A DPT value is too long to send.")
+            return
+        for command in commands:
+            self._send_serial_command(command)
     
     def send_BO_settings(self):
         """Send Part 3 data to STM32 - implement STM32 communication here"""

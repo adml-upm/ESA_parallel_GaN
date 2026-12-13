@@ -146,12 +146,12 @@ Only edit inside the `/* USER CODE BEGIN … */ … /* USER CODE END … */` blo
 
 - **Telemetry (MCU→PC), every 100 ms:** `Vin:%.3fV Vo:%.3fV Iin:%.3fA Io:%.3fA\r\n`. With `SEND_BINARY_ADC_READINGS=1` it sends raw counts with a `b` suffix instead. `serial_comm.SerialManager._parse_telemetry_line` parses both formats. Sensor scaling (divider ratios, shunt × AMC gain × op-amp gain) lives in the `*_factor` constants in `main.c`, so keep those in step with the board design.
 - **Commands (PC→MCU):** newline-terminated ASCII, split on `:` in `Parse_SerialCommand`:
-  - `PWM:DUTY:<pct>`, `PWM:FREQ:<Hz>`, `PWM:DT:<ns>`. Deadtime is rounded up to 5.88 ns ticks and clamped to 32 ticks (≈188 ns). The GUI shows the same quantisation to the user.
+  - `PWM:DUTY:<pct>`, `PWM:FREQ:<Hz>`, `PWM:DT:<ns>`. Deadtime is rounded up to 5.88 ns ticks and clamped to 32 ticks (≈188 ns). The GUI shows the same quantisation and clamp to the user.
   - `BO:ENABLE:<0|1>`, `MODE:BO:…`, `MODE:DPT:<periodic|single_shot>`
   - `DPT:SINGLE_SHOT`, `DPT:SET;key=val;…`. These are parsed but are **still TODO stubs**: DPT operation isn't implemented yet.
 - Known mismatches to watch for:
-  - The GUI sends `BO:SET;…` and `MODE:DPT:active`, which the firmware doesn't handle.
-  - The firmware RX buffer is `CMD_BUFFER_SIZE 64`. A long `DPT:SET;…` line overflows it and is silently dropped.
+  - `send_BO_settings` in the GUI builds `BO:SET;…`, which the firmware doesn't handle (nothing calls it).
+  - The firmware RX buffer is `CMD_BUFFER_SIZE 64`. A longer line is lost, so the GUI splits `DPT:SET;…` into lines of at most 63 characters.
 
 ## Conventions
 

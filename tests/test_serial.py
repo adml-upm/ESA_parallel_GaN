@@ -225,58 +225,22 @@ def test_deadtime_command(warnings, text, command):
     assert warnings == []
 
 
-@pytest.mark.parametrize('text', ['', 'abc', '50%', '-1', '100.1', 'inf', '-inf'])
+@pytest.mark.parametrize('text', ['', 'abc', '50%', '-1', '100.1', 'nan', 'inf', '-inf'])
 def test_invalid_duty_sends_nothing(warnings, text):
     assert send_duty(text) == []
     assert warnings == ['Invalid Duty']
 
 
-@pytest.mark.parametrize('text', ['', 'abc', '100k', '0', '-100', '-inf'])
+@pytest.mark.parametrize('text', ['', 'abc', '100k', '0', '0.0001', '-100', 'nan', 'inf', '-inf'])
 def test_invalid_frequency_sends_nothing(warnings, text):
     assert send_frequency(text) == []
     assert warnings == ['Invalid Frequency']
 
 
-@pytest.mark.parametrize('text', ['', 'abc', '53ns', '-1', '-53', 'nan'])
+@pytest.mark.parametrize('text', ['', 'abc', '53ns', '-0.5', '-1', '-53', 'nan', 'inf', '-inf'])
 def test_invalid_deadtime_sends_nothing(warnings, text):
     assert send_deadtime(text) == []
     assert warnings == ['Invalid Deadtime']
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="BUG: 'nan' passes both range checks, the GUI sends PWM:DUTY:nan")
-def test_nan_duty_sends_nothing(warnings):
-    assert send_duty('nan') == []
-
-
-@pytest.mark.xfail(strict=True, raises=ValueError,
-                   reason="BUG: 'nan' passes the range check, int(round(nan)) raises instead of warning")
-def test_nan_frequency_sends_nothing(warnings):
-    assert send_frequency('nan') == []
-
-
-@pytest.mark.xfail(strict=True, raises=OverflowError,
-                   reason="BUG: 'inf' passes the range check, int(round(inf)) raises instead of warning")
-def test_inf_frequency_sends_nothing(warnings):
-    assert send_frequency('inf') == []
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="BUG: a frequency that rounds to 0 Hz is sent as PWM:FREQ:0")
-def test_frequency_rounding_to_zero_sends_nothing(warnings):
-    assert send_frequency('0.0001') == []
-
-
-@pytest.mark.xfail(strict=True, raises=OverflowError,
-                   reason="BUG: int(float('inf')) raises OverflowError, only ValueError is caught")
-def test_inf_deadtime_sends_nothing(warnings):
-    assert send_deadtime('inf') == []
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="BUG: -0.5 is truncated to 0 before the sign check, the GUI sends PWM:DT:0")
-def test_small_negative_deadtime_sends_nothing(warnings):
-    assert send_deadtime('-0.5') == []
 
 
 # ==================== Deadtime ticks: GUI display vs firmware ====================
@@ -306,57 +270,62 @@ def test_gui_ticks_literal_values(text, ticks):
     assert gui_ticks(text) == ticks
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="BUG: above 188 ns the GUI shows the unclamped ticks, the firmware caps at 32")
 @pytest.mark.parametrize('ns', [189, 200, 500])
-def test_gui_ticks_match_firmware_above_188_ns(ns):
-    assert gui_ticks(str(ns)) == 32
+def test_gui_ticks_are_clamped_above_188_ns(ns):
+    assert gui_ticks(str(ns)) == firmware_ticks(ns) == 32
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="BUG: the GUI shows ticks for the typed value but sends it truncated to whole ns "
-                          "(58.9 ns: shows 11, firmware gets 58 ns = 10)")
 def test_gui_ticks_match_what_is_sent_for_fractional_ns(warnings):
-    command = send_deadtime('58.9')[0]
-    assert gui_ticks('58.9') == firmware_ticks(int(command.split(b':')[2]))
+    assert send_deadtime('58.9') == [b'PWM:DT:58\n']
+    assert gui_ticks('58.9') == 10
+
+
+@pytest.mark.parametrize('text', ['nan', 'inf', '-1'])
+def test_gui_ticks_of_invalid_deadtime(text):
+    assert GUI._format_deadtime_quantization_info(None, text) == 'Invalid value'
 
 
 # ==================== Known GUI / firmware mismatches ====================
-def dpt_settings_with_empty_fields():
-    gui = stand_in(DPT_section_inputs={name: entry('') for name in (
-                       'turn on time 1 (us)', 'turn off time (us)', 'turn on time 2 (us)')},
+def send_dpt_settings(ton1='', mode='periodic'):
+    gui = stand_in(DPT_section_inputs={'turn on time 1 (us)': entry(ton1), 'turn off time (us)': entry(''),
+                                       'turn on time 2 (us)': entry('')},
                    DPT_section_period_var=FakeVar(''),
                    DPT_section_periodic_checkbox_var=FakeVar(False),
-                   DPT_section_mode=FakeVar('periodic'))
+                   DPT_section_mode=FakeVar(mode))
     GUI.send_DPT_settings(gui)
-    assert len(sent(gui)) == 1
-    return sent(gui)[0].decode().rstrip('\n')
+    return sent(gui)
 
 
-def test_dpt_set_text_with_empty_fields():
-    command = dpt_settings_with_empty_fields()
-    assert command == ('DPT:SET;ton1_us=0;toff_us=0;ton2_us=0;mode=periodic;'
-                       'period_ms=0;periodic_enable=0')
-    assert len(command) == 81
+def test_dpt_set_with_empty_fields(warnings):
+    assert send_dpt_settings() == [
+        b'DPT:SET;ton1_us=0;toff_us=0;ton2_us=0;mode=periodic;period_ms=0\n',
+        b'DPT:SET;periodic_enable=0\n']
+
+
+@pytest.mark.parametrize('ton1', ['1', '1.234567', '1' * 47])
+def test_dpt_set_lines_fit_in_firmware_buffer(warnings, ton1):
+    lines = [data.decode().rstrip('\n') for data in send_dpt_settings(ton1, mode='single_shot')]
+    assert all(line.startswith('DPT:SET;') and len(line) <= FIRMWARE_MAX_COMMAND for line in lines), lines
+    keys = [field.split('=')[0] for line in lines for field in line.split(';')[1:]]
+    assert keys == ['ton1_us', 'toff_us', 'ton2_us', 'mode', 'period_ms', 'periodic_enable']
+
+
+def test_dpt_set_with_a_value_too_long_sends_nothing(warnings):
+    assert send_dpt_settings('1' * 60) == []
+    assert warnings == ['Invalid DPT Settings']
 
 
 def test_firmware_command_buffer_size(main_c):
     assert re.search(r'#define\s+CMD_BUFFER_SIZE\s+64\b', main_c)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="BUG: DPT:SET is at least 81 characters, the firmware accepts 63")
-def test_dpt_set_fits_in_firmware_buffer():
-    assert len(dpt_settings_with_empty_fields()) <= FIRMWARE_MAX_COMMAND
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="BUG: the firmware knows MODE:DPT:periodic and :single_shot, not :active")
+@pytest.mark.parametrize('mode', ['periodic', 'single_shot'])
 @pytest.mark.parametrize('method', ['_on_DPT_section_selected', 'DPT_mode_change_callback'])
-def test_dpt_mode_command_selects_a_submode(method):
-    gui = stand_in(_on_part_selection_change=lambda: None, send_DPT_settings=lambda: None)
+def test_dpt_mode_command_selects_the_submode(method, mode):
+    gui = stand_in(DPT_section_mode=FakeVar(mode),
+                   _on_part_selection_change=lambda: None, send_DPT_settings=lambda: None)
     getattr(GUI, method)(gui)
-    assert sent(gui)[0] in (b'MODE:DPT:periodic\n', b'MODE:DPT:single_shot\n')
+    assert sent(gui) == [f'MODE:DPT:{mode}\n'.encode()]
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="BUG: the firmware does not handle BO:SET")
