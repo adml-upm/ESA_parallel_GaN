@@ -489,7 +489,7 @@ class LtSimConfiguration:
         traces = []
         for i in range(1, self.N_devices + 1):
             traces += [f"V(G{i})", f"V(D{i})", f"V(S{i})", f"V(Tj{i})", f"V(X{i}:hemt_s_nols)",
-                       f"I(X{i}:L_drain)", f"I(X{i}:R_drain)", f"I(X {i}:L_common_source)",
+                       f"I(X{i}:L_drain)", f"I(X{i}:R_drain)", f"I(X{i}:L_common_source)",
                        f"I(XG{i}:Lg_minusLcommonsrc)"]
         return traces
 
