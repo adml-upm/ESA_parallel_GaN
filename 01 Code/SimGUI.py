@@ -65,7 +65,7 @@ class SimGUI:
         self.config_file_var = tk.StringVar(value="(no config loaded)")
         self.n_devices_var = tk.StringVar(value="4")
         self.sim_type_var = tk.StringVar(value=list(SIM_TYPE_LABELS)[0])
-        self.k_perturb_var = tk.StringVar(value="0.1")
+        self.k_perturb_var = tk.StringVar(value="0.05")
         self.study_rows = []             # list of dicts of row widgets/vars
         self.node_names = []
         self.elapsed_var = tk.StringVar(value="Elapsed: 0.0 s")
@@ -288,7 +288,7 @@ class SimGUI:
                              state="readonly", width=38)
         combo.pack(side=tk.LEFT, padx=(4, 12))
         combo.bind("<<ComboboxSelected>>", lambda e: self._reset_study_rows())
-        self.k_perturb_label = ttk.Label(bar, text="Default tolerance (p.u.):")
+        self.k_perturb_label = ttk.Label(bar, text="Perturb all by ± (p.u.):")
         self.k_perturb_entry = ttk.Entry(bar, textvariable=self.k_perturb_var, width=8)
         self.add_row_button = ttk.Button(bar, text="Add parameter", command=self.add_study_row)
         self.add_row_button.pack(side=tk.RIGHT)
@@ -339,7 +339,7 @@ class SimGUI:
         widgets = [param_combo, ttk.Label(grid, textvariable=row['base'], width=14, foreground="gray35")]
 
         if sim_type == 'perturbation':
-            row['amount'] = tk.StringVar(value=self.k_perturb_var.get())
+            row['amount'] = tk.StringVar()  # filled with the default tolerance in _show_base_value
             row['mode'] = tk.StringVar(value='rel')
             widgets += [ttk.Entry(grid, textvariable=row['amount'], width=10),
                         ttk.Combobox(grid, textvariable=row['mode'], values=W.PERTURB_MODES, state="readonly",
@@ -370,6 +370,10 @@ class SimGUI:
         key = W.config_key(row['param'].get())
         var = self.config_vars.get(key)
         row['base'].set(f"{var.get()} {W.param_unit(key)}".strip() if var else "")
+        if 'amount' in row:
+            amount, mode = W.default_tolerance(key)
+            row['amount'].set(f"{amount:g}")
+            row['mode'].set(mode)
 
     def _read_study_rows(self):
         rows = []

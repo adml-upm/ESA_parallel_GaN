@@ -143,11 +143,13 @@ class LtSimConfiguration:
                 yield self._config_with(changes), changes
 
     def single_param_perturbation_generator(self):
-        """Generates configurations by perturbing one parameter at a time.
+        """Generates configurations by perturbing one parameter at a time, first up and then down by the
+        same magnitude, so the sensitivity can be taken as a central difference.
         returns: Yields a tuple of (configuration_dict, changed_params_dict) for each configuration."""
         for param_name, perturb_magnitude in self.perturb_params.items():
-            changes = {param_name: self.base_cnfg_dict[param_name] + perturb_magnitude}
-            yield self._config_with(changes), changes
+            for sign in (1, -1):
+                changes = {param_name: self.base_cnfg_dict[param_name] + sign * perturb_magnitude}
+                yield self._config_with(changes), changes
 
     def multiparam_sweep_generator(self):
         """Generates the grid of all combinations of the two parameters in config_ranges.

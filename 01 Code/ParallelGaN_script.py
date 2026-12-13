@@ -5,7 +5,7 @@ The base config and the run itself come from SimWorkflow, so defaults live in on
 import copy
 
 import SimWorkflow as W
-from ResultPlotting import (generate_sweep_plots, generate_perturbation_heat_map,
+from ResultPlotting import (generate_sweep_plots, generate_sensitivity_heat_map,
                             generate_multiparam_heat_maps, plot_wfm_from_all_runs)
 
 # ---------------------------------------------------------------
@@ -14,7 +14,7 @@ BASE_CONFIG_FILE = W.CONFIG_DIR / 'base_config_4dev.json'  # None -> W.build_def
 N_DEVICES = 4             # only used when BASE_CONFIG_FILE is None
 SIM_PATH = W.DEFAULT_SIM_PATH
 SIM_TYPE = 'sweep'        # 'sweep', 'perturbation', 'multiparam'
-K_PERTURB = 0.1           # default relative perturbation (p.u.), shown in the heat map title
+K_PERTURB = 0.05          # 'perturbation': every parameter is simulated at base * (1 ± K_PERTURB)
 SAVE_FIGS = False
 RESULT_FILE = None        # e.g. W.RESULTS_DIR / 'my_study.pkl' to reopen the results in SimGUI later
 
@@ -27,21 +27,15 @@ SWEEPS = [
     # ('Vdrv_on_1', 4.5, 5.5, 5, False),
 ]
 
-# Perturbations: (param, amount, 'rel' | 'abs')
-PERTURBATIONS = [
-    ('Vgs_th_1', 0.1, 'rel'),
-    ('k_gm_factor_1', 0.5, 'rel'),
-    ('Vgs_th_k_corner_1', 0.1, 'rel'),
-    ('Rds_on_base_1', 0.1, 'rel'),
-    ('gm_Tc_1', 0.1, 'rel'),
-    ('Rds_on_Tc_1', 0.1, 'rel'),
-    ('Vgs_th_Tc_1', 0.1, 'rel'),
-    ('Rgate_int_1', 0.1, 'abs'),
-    # ('R_drain_1', K_PERTURB, 'rel'),
-    # ('L_common_source_1', K_PERTURB, 'rel'),
-    # ('Vdrv_on_1', 0.1, 'rel'),
-    # ('T_sw_1', 0.1, 'rel'),
+# Parameters to perturb, all by the same ±K_PERTURB. Their tolerances only weight the second heat map;
+# the defaults are in SimWorkflow.DEFAULT_TOLERANCES. To override one: ('Vgs_th_1', 0.05, 'rel') or
+# ('Vdrive_delay_1', 0.2e-9, 'abs') in PERTURBATIONS below.
+PERTURBED_PARAMS = [
+    'Vgs_th_1', 'k_gm_factor_1', 'Vgs_th_k_corner_1', 'Rds_on_base_1',
+    'gm_Tc_1', 'Rds_on_Tc_1', 'Vgs_th_Tc_1', 'Rgate_int_1',
+    # 'R_g_1', 'L_common_source_1', 'L_source_1', 'L_drain_1', 'Lg_uncommon_1', 'Vdrv_on_1', 'Vdrive_delay_1',
 ]
+PERTURBATIONS = [(p, *W.default_tolerance(p)) for p in PERTURBED_PARAMS]
 
 # ---------------------------------------------------------------
 W.clean_old_temp_files()
@@ -52,7 +46,7 @@ n_devices = int(base_config['N_devices'])
 if SIM_TYPE == 'perturbation':
     study = W.Study(sim_type=SIM_TYPE, perturbations=PERTURBATIONS, k_perturb=K_PERTURB)
 elif SIM_TYPE in ('sweep', 'multiparam'):
-    study = W.Study(sim_type=SIM_TYPE, sweeps=SWEEPS, k_perturb=K_PERTURB)
+    study = W.Study(sim_type=SIM_TYPE, sweeps=SWEEPS)
 else:
     raise ValueError("Invalid SIM_TYPE. Choose from 'sweep', 'perturbation', or 'multiparam'.")
 
@@ -84,9 +78,11 @@ if SIM_TYPE == 'sweep':
     plot_edges(explicit_wfms=['i_drain', 'v_gs'], skip_branches=[])
 elif SIM_TYPE == 'perturbation':
     skip = list(range(3, n_devices + 1))
-    generate_perturbation_heat_map(params_to_plot=result.params_to_plot, meas_res=copy.deepcopy(result.meas_res),
-                                   skip_branches=skip, base_config=base_config, k_perturb=K_PERTURB,
-                                   save_figs=True)
+    for weighted in (False, True):
+        generate_sensitivity_heat_map(params_to_plot=result.params_to_plot, meas_res=result.meas_res,
+                                      explicit_wfms=['e_on', 'e_off', 'cond_ratio'], k_perturb=K_PERTURB,
+                                      skip_branches=[f'x{i}_' for i in skip], tolerances=result.tolerances,
+                                      weight_by_tolerance=weighted, save_figs=True)
     plot_edges(explicit_wfms=[], skip_branches=skip)
 elif SIM_TYPE == 'multiparam':
     generate_multiparam_heat_maps(params_to_plot=result.params_to_plot, meas_res=result.meas_res,

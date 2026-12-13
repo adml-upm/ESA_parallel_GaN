@@ -199,59 +199,91 @@ def generate_perturbation_barplots(params_to_plot, meas_res, skip_branches=None,
                 plt.savefig(plot_path)
                 plt.close()
 
-def generate_perturbation_heat_map(params_to_plot, meas_res, skip_branches=None, base_config=None, 
-                                   k_perturb: float | None=None, save_figs=True):
-    # Remove first sim of all (base case) if present
-    base_meas_res = meas_res.pop(sorted(meas_res.keys())[0], None)
+# A cell is flagged as nonlinear when the one-sided sensitivities (+ run and - run) differ by more than
+# NONLINEAR_REL of the larger one. Differences below NONLINEAR_MIN_S are ignored as simulator noise.
+NONLINEAR_REL = 0.25
+NONLINEAR_MIN_S = 0.02
 
-    variational_dict = {}
-    for param_to_plot in params_to_plot:
-        if param_to_plot not in variational_dict:
-            variational_dict[param_to_plot] = {}
 
-        # Collect measurement results for entries where param_to_plot is present in config_changes
-        for sim_file_name, sim_dict in meas_res.items():
-            if param_to_plot not in sim_dict['config_changes'].keys():
+def normalized_sensitivities(params_to_plot, meas_res, k_perturb):
+    """Normalized sensitivity S = (dY/|Y0|) / (dp/|p0|) of every measurement to every parameter, as a central
+    difference of the runs at p0 + k*|p0| and p0 - k*|p0|: S = (Y+ - Y-) / (2 * k * |Y0|).
+    S = 0.5 means: 1% more of the parameter gives 0.5% more of the measurement.
+    returns: (S, nonlinear), two DataFrames with one row per parameter and one column per measurement.
+    Parameters without both runs (failed or stopped) are left out; S is NaN where Y0 is 0 or missing."""
+    base = next((e['meas results'] for e in meas_res.values() if not e['config_changes']), None)
+    if base is None:
+        raise ValueError("The sensitivity needs the base run, which is not in the results")
+    s_rows, flag_rows = {}, {}
+    for param in params_to_plot:
+        runs = sorted((e for e in meas_res.values() if param in e['config_changes']),
+                      key=lambda e: e['config_changes'][param])
+        if len(runs) != 2:
+            print(f"{friendly_name(param)}: needs a + and a - run, found {len(runs)}. Left out of the heat map.")
+            continue
+        low, high = (r['meas results'] for r in runs)
+        s_row, flag_row = {}, {}
+        for key, y0 in base.items():
+            if not y0 or key not in low or key not in high:
+                s_row[key], flag_row[key] = np.nan, False
                 continue
+            s_plus = (high[key] - y0) / (k_perturb * abs(y0))
+            s_minus = (y0 - low[key]) / (k_perturb * abs(y0))
+            s_row[key] = (s_plus + s_minus) / 2
+            flag_row[key] = abs(s_plus - s_minus) > max(NONLINEAR_REL * max(abs(s_plus), abs(s_minus)),
+                                                       NONLINEAR_MIN_S)
+        s_rows[friendly_name(param)], flag_rows[friendly_name(param)] = s_row, flag_row
+    if not s_rows:
+        raise ValueError("No parameter has both its + and - run. Results saved before the ± perturbation "
+                         "was introduced only have the + run; simulate the study again.")
+    return pd.DataFrame.from_dict(s_rows, orient='index'), pd.DataFrame.from_dict(flag_rows, orient='index')
 
-            for meas_key, meas_val in sim_dict['meas results'].items():
-                if any([str(skip_int) in meas_key for skip_int in skip_branches]):
-                    continue
-                base_val = base_meas_res['meas results'][meas_key]
-                try:
-                    percent_var = 100 * (meas_val - base_val) / base_val
-                except ZeroDivisionError:
-                    continue
-                variational_dict[param_to_plot][meas_key] = percent_var
-    
-    epc_map = LtSimConfiguration().inverse_epc_model_param_mapping
-    # Rename rows and columns for better readability
-    renamed_variational_dict = {'_'.join([epc_map[k.rsplit('_', 1)[0]],k.rsplit('_', 1)[-1]]): v for k, v in variational_dict.items()}
-    
 
-    # Build DataFrame at the end
-    variation_df = pd.DataFrame.from_dict(renamed_variational_dict, orient="index")
-    print(variation_df.head)
+def generate_sensitivity_heat_map(params_to_plot, meas_res, explicit_wfms=[], skip_branches=None, k_perturb=0.05,
+                                  tolerances=None, weight_by_tolerance=False, save_figs=True):
+    """Heat map of the normalized sensitivities (see normalized_sensitivities), strongest parameter on top.
+    weight_by_tolerance: multiply each row by that parameter's tolerance, which gives the % change of the
+    measurement expected at that tolerance (linear estimate, too large when it nears 100%). This ranks what matters on a real board.
+    tolerances: {param: ± tolerance in p.u. of the base value}, needed for weight_by_tolerance.
+    explicit_wfms: measurement names without the device prefix, e.g. ['e_on']. Empty = all.
+    Cells marked * are nonlinear: the + and - runs give clearly different sensitivities."""
+    sens, nonlinear = normalized_sensitivities(params_to_plot, meas_res, k_perturb)
+    columns = [k for k in sorted(sens.columns, key=lambda k: (k.partition('_')[2], k))
+               if not any(skip in k for skip in (skip_branches or []))
+               and (not explicit_wfms or k.partition('_')[2] in explicit_wfms)]
+    if not columns:
+        raise ValueError("No measurements left to plot")
+    values = sens[columns]
+    row_labels = {}
+    if weight_by_tolerance:
+        tol = {friendly_name(p): t for p, t in (tolerances or {}).items()}
+        missing = [p for p in values.index if p not in tol]
+        if missing:
+            raise ValueError(f"No tolerance given for {', '.join(missing)}")
+        values = values.mul([100 * tol[p] for p in values.index], axis=0)  # % change of the measurement
+        row_labels = {p: f'{p} (±{100 * tol[p]:.3g}%)' for p in values.index}
+    values = values.loc[values.abs().max(axis=1).sort_values(ascending=False).index]
+    flags = nonlinear.loc[values.index, columns]
+    annot = values.map(lambda v: '' if pd.isna(v) else f'{v:.2f}') + flags.map(lambda f: '*' if f else '')
+    label = 'Expected change at tolerance [%]' if weight_by_tolerance else 'S [% per %]'
 
-    # Plot seaborn heatmap
-    plt.figure(figsize=(0.8 * variation_df.shape[1], 0.4 * variation_df.shape[0]), layout='constrained')
-    sns.heatmap(
-        variation_df,
-        annot=True, fmt=".2f", cmap="coolwarm", center=0,
-        cbar_kws={'label': '% Variation vs Base'}
-    )
-    
-    plt.title(f"Sensitivity Heatmap: Percent variation for K_perturbation={str(100*k_perturb)}%")
-    plt.ylabel(f"Modified Variable")
-    plt.xlabel("Measured Metric")
+    fig, ax = plt.subplots(figsize=(0.75 * len(columns) + 4, 0.4 * len(values) + 2.5), layout='constrained')
+    vmax = np.nan_to_num(values.abs().max().max()) or 1.0
+    sns.heatmap(values.rename(index=row_labels), ax=ax, annot=annot, fmt='', cmap='RdBu_r', vmin=-vmax, vmax=vmax,
+                cbar_kws={'label': label})
+    ax.tick_params(axis='y', labelrotation=0)
+    ax.tick_params(axis='x', labelrotation=45)
+    ax.set(xlabel='Measurement', ylabel='Perturbed parameter')
+    title = 'Sensitivity x tolerance' if weight_by_tolerance else 'Normalized sensitivity'
+    fig.suptitle(f'{title}, from ±{100 * k_perturb:.3g}% runs (* = nonlinear)')
 
     if not save_figs:
         plt.show()
     else:
         output_folder = './plots'
         os.makedirs(output_folder, exist_ok=True)
-        plot_path = os.path.join(output_folder, 'perturbation_heat_map.png')
-        plt.savefig(plot_path)
+        name = 'sensitivity_x_tolerance' if weight_by_tolerance else 'sensitivity'
+        plt.savefig(os.path.join(output_folder, f'{name}_heat_map.png'))
         plt.close()
 
 def plot_wfm_from_all_runs(meas_res, explicit_wfms=[], skip_branches=None, base_config=None, edge=None, save_figs=True):
