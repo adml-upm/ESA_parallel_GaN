@@ -1,4 +1,5 @@
-"""Per-device HEMT model variants: reading the library and writing the modified .subckt files."""
+"""Per-device HEMT model variants: reading the library and writing the modified .subckt files.
+Every device gets its own variant in every run, and the config values override the library."""
 import pytest
 from SimConfiguration import LtSimConfiguration
 
@@ -66,16 +67,15 @@ def test_one_param_change_alters_only_that_value_and_the_name(param, make_config
 def test_two_params_on_one_device_share_one_variant(make_config, prepare):
     r = prepare(make_config(), {'k2_2': 2.0, 'rpara_2': 0.002})
 
-    assert variant_files(r) == ['ParGan_V4_1_EPC2305_2.lib']
+    assert variant_files(r) == [f'ParGan_V4_1_EPC2305_{i}.lib' for i in range(1, 5)]
     text = (r.out_dir / 'ParGan_V4_1_EPC2305_2.lib').read_text(encoding='utf-8')
     assert 'k2=2.0 ' in text
     assert 'rpara=0.002' in text
 
 
-def test_changes_on_two_devices_give_two_variants(make_config, prepare):
+def test_changes_on_two_devices_stay_apart(make_config, prepare):
     r = prepare(make_config(), {'k2_1': 2.0, 'k2_3': 1.5})
 
-    assert variant_files(r) == ['ParGan_V4_1_EPC2305_1.lib', 'ParGan_V4_1_EPC2305_3.lib']
     first = (r.out_dir / 'ParGan_V4_1_EPC2305_1.lib').read_text(encoding='utf-8')
     third = (r.out_dir / 'ParGan_V4_1_EPC2305_3.lib').read_text(encoding='utf-8')
     assert 'k2=2.0 ' in first and 'k2=1.5 ' not in first
@@ -86,20 +86,22 @@ def test_file_name_lib_line_and_dev_name_agree(make_config, prepare):
     r = prepare(make_config(), {'k2_3': 2.0}, sim_index=7)
 
     assert r.cfg['dev_3'] == 'EPC2305_3'
-    assert [r.cfg[f'dev_{i}'] for i in (1, 2, 4)] == ['EPC2305'] * 3
-    assert variant_files(r) == ['ParGan_V4_7_EPC2305_3.lib']
+    assert variant_files(r) == [f'ParGan_V4_7_EPC2305_{i}.lib' for i in range(1, 5)]
     assert '.lib ParGan_V4_7_EPC2305_3.lib' in r.text
     assert '.param dev_3="EPC2305_3"' in r.text
     variant = (r.out_dir / 'ParGan_V4_7_EPC2305_3.lib').read_text(encoding='utf-8')
     assert variant.startswith('.subckt EPC2305_3 ')
 
 
-def test_base_run_creates_no_variant(make_config, prepare):
+def test_base_run_gives_every_device_an_unchanged_variant(make_config, prepare, lib_path):
     r = prepare(make_config())
 
-    assert variant_files(r) == []
-    assert '.lib ParGan_V4' not in r.text
-    assert [r.cfg[f'dev_{i}'] for i in range(1, 5)] == ['EPC2305'] * 4
+    assert [r.cfg[f'dev_{i}'] for i in range(1, 5)] == [f'EPC2305_{i}' for i in range(1, 5)]
+    for i in range(1, 5):
+        expected = subckt_block(lib_path, 'EPC2305').replace('.subckt EPC2305 ', f'.subckt EPC2305_{i} ')
+        written = (r.out_dir / f'ParGan_V4_1_EPC2305_{i}.lib').read_text(encoding='utf-8')
+        assert written.rstrip('\n') == expected
+        assert f'.lib ParGan_V4_1_EPC2305_{i}.lib' in r.text
 
 
 def test_source_library_is_left_byte_identical(make_config, prepare, lib_path):
@@ -121,8 +123,6 @@ def test_unknown_model_is_named_in_the_error(make_config, prepare):
         prepare(unknown, {'k2_1': 2.0})
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="reset_and_trim_netlist builds every variant from the last device's model")
 def test_variant_is_built_from_its_own_devices_model(make_config, prepare):
     r = prepare(make_config(2, dev_1='EPC2001', dev_2='EPC2305'), {'k2_1': 2.0})
 
@@ -132,9 +132,6 @@ def test_variant_is_built_from_its_own_devices_model(make_config, prepare):
     assert 'Wg=2194000' not in variant   # EPC2305 die size
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="HEMT params edited in the base config are ignored: variants only get the values "
-                          "that differ from the base config")
 @pytest.mark.parametrize('changes', [None, {'R_drain_2': 2e-3}], ids=['base_run', 'other_param_varied'])
 def test_hemt_value_edited_in_base_config_is_simulated(changes, make_config, prepare):
     r = prepare(make_config(k2_2=2.4), changes)

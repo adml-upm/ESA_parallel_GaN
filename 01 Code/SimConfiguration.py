@@ -299,6 +299,9 @@ class LtSimConfiguration:
                 def _replace_assign(m):
                     lhs = m.group(1)
                     rhs = m.group(2)
+                    number = re.match(r'\{?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)', rhs)
+                    if number and float(number.group(1)) == hemt_param_changes[param_spice_name]:
+                        return m.group(0)
                     if rhs.startswith('{') and rhs.endswith('}'):
                         inner = rhs[1:-1]
                         m2 = re.match(r'\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(.*)$', inner)
@@ -362,29 +365,20 @@ class LtSimConfiguration:
             netlist.remove_component(f'R{i}')
             netlist.remove_component(f'R_{i-1}{i}')
         
-        # Check for EPC parameters that differ from the base configuration
-        changed_params_by_device = {}
+        # Every device simulates its own model variant '<part>_<i>': the library .subckt of the part named
+        # by dev_<i>, with all HEMT params of the config for that device (base values and study changes).
+        # The config always overrides the library.
         for i in range(1, self.N_devices + 1):
-            # new_cnfg['A1_1']=10
-            device_key = new_cnfg[f'dev_{i}']
-            changed_params = {k: v for k, v in new_cnfg.items() if k.endswith(f'_{i}') and self.base_cnfg_dict[k] != v}
-            if changed_params:
-                changed_params_by_device[device_key.split('_')[0] + f'_{i}'] = changed_params
-                new_cnfg[f'dev_{i}'] = device_key.split('_')[0] + f'_{i}'
-            # Update changed params
-        
-        # device_key may already carry a '_<i>' suffix (e.g. 'EPC2305_4'); the library only has the base model
-        changed_device_models = self.generate_modif_device_models(orig_hemt_name=device_key.split('_')[0],
-                                                                  model_changes=changed_params_by_device)
-        for block in changed_device_models:
-            # Construct the new file name using the asc file name and the second string after a space in the block
-            device_name = block.splitlines()[0].split()[1]
+            part = new_cnfg[f'dev_{i}'].split('_')[0]  # dev_<i> may already carry the '_<i>' suffix
+            device_name = f'{part}_{i}'
+            new_cnfg[f'dev_{i}'] = device_name
+            hemt_params = {k: v for k, v in new_cnfg.items()
+                           if k.endswith(f'_{i}') and self._is_epc_param(k, type='spice')}
+            (block,) = self.generate_modif_device_models(orig_hemt_name=part,
+                                                         model_changes={device_name: hemt_params})
             lib_file_path = Path(self.sim_output_folder) / f"{netlist.asc_file_path.stem}_{sim_index}_{device_name}.lib"
-            # Write the modified block to the .lib file
             with open(lib_file_path, 'w', encoding='utf-8') as lib_file:
                 lib_file.write(block + '\n')
-            
-            # Add a .lib instruction to the netlist for the newly created .lib file
             netlist.add_instruction(f".lib {lib_file_path.name}")
 
     def introduce_meas_commands(self, new_cnfg: dict, netlist):

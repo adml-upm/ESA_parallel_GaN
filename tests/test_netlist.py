@@ -241,6 +241,8 @@ def test_param_lines_match_the_config(make_config, prepare):
                 values[key.lower()] = value
     for key, expected in cfg.items():
         written = values[key.lower()]
+        if key.startswith('dev_'):
+            expected = f"{expected}_{key[4:]}"  # every device has its own model variant
         if isinstance(expected, str):
             assert written.strip('"') == expected, key
         else:
@@ -260,17 +262,14 @@ def test_scan_asc_nodes_stops_at_n(n):
     assert indices == set(range(1, n + 1))
 
 
-# ---------------------------------------------------------------- known bugs
-@pytest.mark.xfail(strict=True, reason="Known bug: with different part numbers in one run, every modified copy "
-                                       "is built from the last device's .subckt (reset_and_trim_netlist)")
+# ---------------------------------------------------------------- per-device model variants
 def test_variant_is_built_from_its_own_part(make_config, prepare):
     result = prepare(make_config(2, dev_1='EPC2302'), changes={'k2_1': 2.0})
-    (lib,) = result.out_dir.glob('*.lib')
-    assert 'A1={1.698e-02*aWg}' in lib.read_text(encoding='utf-8')  # EPC2302; EPC2305 has 2.013e-02
+    lib = (result.out_dir / 'ParGan_V4_1_EPC2302_1.lib').read_text(encoding='utf-8')
+    assert 'Wg=2720000 ' in lib  # EPC2302 die; EPC2305 has 2194000
 
 
-@pytest.mark.xfail(strict=True, reason="Known bug: a HEMT model value edited in the base config makes no model "
-                                       "copy, so the library value is simulated")
 def test_hemt_value_edited_in_base_config_is_used(make_config, prepare):
     result = prepare(make_config(2, k2_2=2.0))
     assert result.cfg['dev_2'] == 'EPC2305_2'
+    assert 'k2=2.0 ' in (result.out_dir / 'ParGan_V4_1_EPC2305_2.lib').read_text(encoding='utf-8')
