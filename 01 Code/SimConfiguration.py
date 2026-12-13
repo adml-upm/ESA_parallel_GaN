@@ -165,6 +165,25 @@ class LtSimConfiguration:
         raise ValueError("Not yet implemented")
         self.base_cnfg_dict['self.N_devices'] = self.N_devices
 
+    def _read_hemt_lib(self) -> str:
+        try:
+            return Path(self.hemt_lib_path).read_text(encoding='utf-8')
+        except FileNotFoundError:
+            raise ValueError(f"HEMT library file not found: {self.hemt_lib_path}") from None
+
+    def _hemt_not_found(self, names) -> ValueError:
+        return ValueError(f"HEMT model {', '.join(repr(n) for n in names)} not found in the library file "
+                          f"{self.hemt_lib_path}. Check the model name (dev_<i>) or add its .subckt to that file.")
+
+    def check_hemt_models(self, names):
+        """Raises ValueError naming the models that have no .subckt in the library file.
+        Case-insensitive, like LTspice."""
+        in_lib = {m.lower() for m in re.findall(r'^\s*\.subckt\s+(\S+)', self._read_hemt_lib(),
+                                                re.MULTILINE | re.IGNORECASE)}
+        missing = [n for n in dict.fromkeys(names) if n.lower() not in in_lib]
+        if missing:
+            raise self._hemt_not_found(missing)
+
     def get_hemt_parameters_from_lib(self, hemt_name: str|list='EPC2305'):
         """Retrieves HEMT parameters from the library file.
         hemt_name: Name of the HEMT device in the library (e.g., 'EPC2305') or list of names.
@@ -173,8 +192,7 @@ class LtSimConfiguration:
         if isinstance(hemt_name, str):
             hemt_name = [hemt_name]  # make it a list for uniform processing
 
-        with open(self.hemt_lib_path, "r", encoding="utf-8") as f:
-            file_text = f.read()
+        file_text = self._read_hemt_lib()
 
         all_hemt_params = {k: None for k in hemt_name}
         for hemt in hemt_name:
@@ -184,9 +202,9 @@ class LtSimConfiguration:
                 re.DOTALL | re.MULTILINE | re.IGNORECASE)
 
             match = device_block_re.search(file_text)
+            if not match or match.group(1) != hemt:
+                raise self._hemt_not_found([hemt])
             device_definition_block = match.group(0)
-            if match.group(1) != hemt:
-                raise ValueError(f"HEMT device {hemt} not found in the library file.")
 
             # collect logical .param lines (handle continuation lines starting with '+')
             param_line_matches = []
@@ -257,7 +275,7 @@ class LtSimConfiguration:
             re.DOTALL | re.MULTILINE | re.IGNORECASE)
         match = device_block_re.search(orig_lib_text)
         if not match:
-            raise ValueError(f"HEMT device {orig_hemt_name} not found in the library file.")
+            raise self._hemt_not_found([orig_hemt_name])
         orig_device_definition_block = match.group(0)
         
         # For each new model, create a modified block and collect it
@@ -295,74 +313,6 @@ class LtSimConfiguration:
             modified_blocks.append(modif_dev_def_block)
         
         return modified_blocks
-
-    def generate_modif_lib(self, orig_hemt_name: str='EPC2305', model_changes: dict=None):
-        """
-        model_changes: dict of {new_model_name: param_changes_dict}
-        Each param_changes_dict is {param_spice_name: new_value}
-        """
-        if model_changes is None or model_changes == {}:
-            return  # Nothing to do
-
-        # Read the original file and extract the original text
-        lib_path = Path(self.hemt_lib_path)
-        with open(lib_path, 'r', encoding='utf-8') as f:
-            orig_lib_text = f.read()
-    
-        # Find the marker and cut everything after it
-        marker_re = re.compile(r'(?m)^.*\*\*\*MODIFIED MODELS FOLLOW THIS COMMENT\*\*\*.*$')
-        m_marker = marker_re.search(orig_lib_text)
-        if not m_marker:
-            raise ValueError("Marker for modified models not found in library file. Please add a line with '***MODIFIED MODELS FOLLOW THIS COMMENT***' after all original models")
-        cut_pos = m_marker.end()
-        out_text = orig_lib_text[:cut_pos] + '\n'
-        separator_string = '* ------------------ Modified Model ------------------ \n'
-    
-        # Find the original device definition block
-        device_block_re = re.compile(
-            rf'^\s*\.subckt\s+({re.escape(orig_hemt_name)})\s+gatein\s+drainin\s+sourcein\b(.*?^\s*\.ends\b)',
-            re.DOTALL | re.MULTILINE | re.IGNORECASE)
-        match = device_block_re.search(orig_lib_text)
-        if not match:
-            raise ValueError(f"HEMT device {orig_hemt_name} not found in the library file.")
-        orig_device_definition_block = match.group(0)
-    
-        # For each new model, create a modified block and append it
-        for new_hemt_name, hemt_param_changes in model_changes.items():
-            # Rename the device in the .subckt line to new_hemt_name
-            subckt_name_re = re.compile(r'(^\s*\.subckt\s+)(\S+)', re.IGNORECASE | re.MULTILINE)
-            def _rename_subckt(m):
-                prefix, name = m.group(1), m.group(2)
-                return prefix + new_hemt_name
-            modif_dev_def_block = subckt_name_re.sub(_rename_subckt, orig_device_definition_block, count=1)
-    
-            # Apply parameter changes (reuse original logic)
-            for param_spice_name in hemt_param_changes.keys():
-                if not self._is_epc_param(param_spice_name, type='spice'):
-                    continue
-                new_val_str = repr(hemt_param_changes[param_spice_name])
-                pat = re.compile(r'(?<!\w)(' + re.escape(param_spice_name.rsplit('_', 1)[0]) + r')\s*=\s*(\{.*?\}|[^\s]+)', re.DOTALL | re.IGNORECASE)
-                def _replace_assign(m):
-                    lhs = m.group(1)
-                    rhs = m.group(2)
-                    if rhs.startswith('{') and rhs.endswith('}'):
-                        inner = rhs[1:-1]
-                        m2 = re.match(r'\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(.*)$', inner)
-                        if m2:
-                            rest = m2.group(2) or ''
-                            rest = re.sub(r'\s+', '', rest)
-                            return lhs + '={' + new_val_str + rest + '}'
-                        return lhs + '={' + new_val_str + '}'
-                    else:
-                        return f"{lhs}={new_val_str}"
-                modif_dev_def_block = pat.sub(_replace_assign, modif_dev_def_block)
-    
-            # Append the modified block
-            out_text += separator_string + modif_dev_def_block + '\n'
-    
-        # Write the modified content back
-        with open(lib_path, 'w', encoding='utf-8') as f:
-            f.write(out_text)
 
     def update_netlist_params(self, new_cnfg: dict, netlist):
         # Update all params & sim command
@@ -421,7 +371,6 @@ class LtSimConfiguration:
                 new_cnfg[f'dev_{i}'] = device_key.split('_')[0] + f'_{i}'
             # Update changed params
         
-        # self.generate_modif_lib(orig_hemt_name=device_key, model_changes=changed_params_by_device)
         # device_key may already carry a '_<i>' suffix (e.g. 'EPC2305_4'); the library only has the base model
         changed_device_models = self.generate_modif_device_models(orig_hemt_name=device_key.split('_')[0],
                                                                   model_changes=changed_params_by_device)
@@ -526,10 +475,9 @@ if __name__ == "__main__":
     
     sim_config = LtSimConfiguration()
     a_dict = sim_config.get_hemt_parameters_from_lib(hemt_name='EPC2305')
-    a_dict = sim_config.get_hemt_parameters_from_lib(hemt_name=['EPC2305', 'EPC2305_modified'])
 
     model_changes = {
     'EPC2305_mod1': {'A1': 1.2, 'k2': 2.3},
     'EPC2305_modified': {}
     }
-    sim_config.generate_modif_lib(orig_hemt_name='EPC2305', model_changes=model_changes)
+    blocks = sim_config.generate_modif_device_models(orig_hemt_name='EPC2305', model_changes=model_changes)

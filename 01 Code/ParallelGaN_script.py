@@ -44,6 +44,7 @@ PERTURBATIONS = [
 ]
 
 # ---------------------------------------------------------------
+W.clean_old_temp_files()
 base_config = (W.load_base_config(BASE_CONFIG_FILE) if BASE_CONFIG_FILE
                else W.build_default_base_config(N_DEVICES))
 n_devices = int(base_config['N_devices'])

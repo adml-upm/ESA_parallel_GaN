@@ -53,7 +53,7 @@ The scripts are configured by editing them, not through a CLI. `ParallelGaN_scri
 `SimConfiguration.LtSimConfiguration` holds the main logic:
 
 - **Friendly name ↔ SPICE name mapping** is in `epc_model_param_mapping` (e.g. `Vgs_th`→`k2`, `k_gm_factor`→`A1`, `Rds_on_base`→`rpara`, `Rgate_int`→`rg_value`). The `add_*` methods accept the friendly name (`'Vgs_th_1'`) and convert it to the SPICE name (`'k2_1'`). Any parameter must already exist in `base_cnfg_dict`, or the method raises.
-- **Per-device model variants:** when an EPC model parameter of device *i* changes, the device is renamed `EPC2305_<i>`. `reset_and_trim_netlist` then writes a modified `.subckt` copy to `temp/<asc stem>_<sim_index>_EPC2305_<i>.lib` and adds a `.lib` line to the netlist. The source library `02 Simulations/00 ComonLibs/EPCGaNLibrary.lib` is never modified on this path. (`generate_modif_lib`, which rewrites the library in place after a marker comment, is legacy and its call is commented out.)
+- **Per-device model variants:** when an EPC model parameter of device *i* changes, the device is renamed `EPC2305_<i>`. `reset_and_trim_netlist` then writes a modified `.subckt` copy to `temp/<asc stem>_<sim_index>_EPC2305_<i>.lib` and adds a `.lib` line to the netlist. The source library `02 Simulations/00 ComonLibs/EPCGaNLibrary.lib` is never modified on this path.
 - **Netlist trimming:** the schematic `ParGan_V4.asc` draws `TOTAL_DRAWN_DEVICES = 10` branches. Branches `N_devices+1..10` are removed by component name (`X{i}`, `XG{i}`, `Vgdrv{i}`, `R{i}`, `R_{i-1}{i}`). If you rename components in the `.asc`, this code must change with them.
 - `update_netlist_params` sets `.tran` (2 switching periods) and writes every config key as `.param`. It also rebuilds each gate driver `PULSE(...)` source and each loss behavioural source `B{i}`.
 - `introduce_meas_commands` adds the per-device `.meas` lines: `X{i}_E_on`, `_E_off`, `_vds_pk`, `_vgs_pk`, `_rms_i`, `_MaxTj_on/off` and `_cond_ratio`. Plotting code finds results by these names. LTspice reports them in lowercase (`x1_e_on`).
@@ -126,6 +126,8 @@ Failed runs are dropped.
 **Gotchas.**
 
 - `run_study` registers `02 Simulations/00 ComonLibs` as an AscEditor library path. Without it, `gate_cell_V1.asy` is only found when the CWD is the repo root.
+- At startup, `SimGUI` and `ParallelGaN_script.py` call `clean_old_temp_files`, which deletes `.raw` and `.lib` files in `temp/` older than `TEMP_MAX_AGE_DAYS` (14). Saved studies in `results/` are never deleted.
+- `validate_base_config` checks that every `dev_<i>` has a `.subckt` in the library, so a missing model is reported before anything runs.
 - `run_study` also `chdir`s to the repo root while it runs. That changes the CWD of the whole process.
 - Every LTspice run uses all CPU threads. `PARALLEL_SIMS = cpu_count // 4` (8 on 32 threads). At 16, runs slowed from ~3 s to over 30 s and were killed by `SIM_TIMEOUT_S`.
 - LTspice rejects 0 Ω resistors ("Resistance must not be zero"). `build_study` and `validate_base_config` refuse them.

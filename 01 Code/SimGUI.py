@@ -629,6 +629,7 @@ class SimGUI:
 
 
 def main():
+    W.clean_old_temp_files()
     plt.ion()  # plt.show() inside ResultPlotting returns immediately; figure windows share the Tk loop
     root = tk.Tk()
     SimGUI(root)

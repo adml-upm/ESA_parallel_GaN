@@ -43,6 +43,9 @@ TOTAL_DRAWN_DEVICES = 10  # HEMT branches drawn in ParGan_V4.asc
 # Measured on 32 threads (10x10 grid): 16 parallel 67 s (longest run 20-39 s), 8 parallel 75 s (longest 5.5 s).
 PARALLEL_SIMS = max(1, (os.cpu_count() or 4) // 4)
 SIM_TIMEOUT_S = 30  # default per-run timeout; the GUI can override it per study
+# clean_old_temp_files: LTspice waveforms (.raw) and per-run model copies (.lib) in temp/ older than this are deleted
+TEMP_MAX_AGE_DAYS = 14
+TEMP_CLEAN_SUFFIXES = ('.raw', '.lib')
 
 # Traces inside each hemt_cell instance X{i}; not visible as FLAGs in the top-level .asc
 HEMT_CELL_TRACES = ('I(X{i}:L_drain)', 'V(X{i}:hemt_s_nols)')
@@ -52,6 +55,27 @@ _DERIVED_SOURCES = {'i_drain': ('I(X{i}:L_drain)',),
                     'v_gs': ('V(G{i})', 'V(S{i})'),
                     'v_ds': ('V(D{i})', 'V(S{i})'),
                     'Tj': ('V(Tj{i})',)}
+
+
+# ==================== Startup cleanup ====================
+def clean_old_temp_files() -> int:
+    """Delete the .raw and .lib files directly in temp/ last written more than TEMP_MAX_AGE_DAYS ago.
+    Called once when SimGUI or ParallelGaN_script starts. Files in use are skipped.
+    Saved studies in results/ are not touched. returns: number of files deleted."""
+    if not OUTPUT_DIR.is_dir():
+        return 0
+    cutoff = time.time() - TEMP_MAX_AGE_DAYS * 24 * 3600
+    deleted = 0
+    for path in OUTPUT_DIR.iterdir():
+        try:
+            if path.suffix.lower() in TEMP_CLEAN_SUFFIXES and path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                deleted += 1
+        except OSError:
+            continue  # open in LTspice or already gone
+    if deleted:
+        print(f"Deleted {deleted} .raw/.lib files older than {TEMP_MAX_AGE_DAYS} days from {OUTPUT_DIR}")
+    return deleted
 
 
 # ==================== Base configuration ====================
@@ -171,6 +195,7 @@ def validate_base_config(cfg: dict):
     if missing:
         raise ValueError(f"Config has no entries for: {', '.join(missing[:5])}"
                          f"{'...' if len(missing) > 5 else ''}. Load a config made for {n} devices.")
+    LtSimConfiguration().check_hemt_models([cfg[f'dev_{i}'] for i in range(1, n + 1) if f'dev_{i}' in cfg])
     zero_r = [k for k, v in cfg.items() if param_unit(k) == 'Ω' and v == 0]
     if zero_r:
         raise ValueError(f"LTspice rejects 0 Ω resistors: {', '.join(zero_r)}. Use a small value such as 1m.")
