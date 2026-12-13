@@ -44,7 +44,7 @@ def collect(monkeypatch, traces: dict, dataset: dict, n_devices: int) -> dict:
     monkeypatch.setattr(W, 'RawRead', FakeRaw)
     monkeypatch.setattr(W, 'LTSpiceLogReader', FakeLog)
     entry = {'config_changes': {}}
-    W._collect_results(entry, 'run.raw', 'run.log', list(traces), n_devices)
+    W._collect_results(entry, 'run.raw', 'run.log', list(traces), n_devices, npy_path=W.OUTPUT_DIR / 'run.npy')
     return entry
 
 
@@ -63,6 +63,18 @@ def test_collect_results_subtracts_source_voltage(monkeypatch):
     assert list(wfm['Tj_1']) == [25, 26, 27]
     assert sorted(entry['traces']) == sorted(DEVICE_1_TRACES)
     assert list(entry['traces']['V(G1)']) == [5, 6, 7]
+
+
+def test_collected_traces_are_memory_mapped_and_saved_into_the_pkl(monkeypatch, make_config, tmp_path):
+    entry = collect(monkeypatch, DEVICE_1_TRACES, {}, 1)
+    assert isinstance(entry['traces']['V(G1)'], np.memmap)
+    assert isinstance(entry['waveforms']['v_gs_1'], np.memmap)
+    result = fake_result(make_config, 'sweep')
+    result.meas_res = {'sim_1': entry}
+    W.save_result(result, tmp_path / 'r.pkl')
+    loaded = W.load_result(tmp_path / 'r.pkl').meas_res['sim_1']
+    assert type(loaded['traces']['V(G1)']) is np.ndarray
+    assert_same(entry, loaded)
 
 
 def test_collect_results_skips_waveforms_with_a_missing_source(monkeypatch):
@@ -296,7 +308,7 @@ def test_edge_zoom_uses_the_timing_of_the_plotted_device(make_config, shown):
 
 
 # ==================== Temp cleanup ====================
-def test_clean_old_temp_files_deletes_only_old_raw_and_lib():
+def test_clean_old_temp_files_deletes_only_old_raw_npy_and_lib():
     def make(name, age_days):
         path = W.OUTPUT_DIR / name
         path.parent.mkdir(exist_ok=True)
@@ -305,10 +317,10 @@ def test_clean_old_temp_files_deletes_only_old_raw_and_lib():
         os.utime(path, (stamp, stamp))
         return path
 
-    deleted = [make('old.raw', 15), make('old.lib', 15), make('OLD2.RAW', 40)]
-    kept = [make('new.raw', 13), make('new.lib', 0), make('old.log', 40), make('old.asc', 40),
+    deleted = [make('old.raw', 15), make('old.lib', 15), make('OLD2.RAW', 40), make('old.npy', 15)]
+    kept = [make('new.raw', 13), make('new.lib', 0), make('new.npy', 13), make('old.log', 40), make('old.asc', 40),
             make('old.net', 40), make('sub/old.raw', 40)]
-    assert W.clean_old_temp_files() == 3
+    assert W.clean_old_temp_files() == 4
     assert [p.name for p in deleted if p.exists()] == []
     assert [p.name for p in kept if not p.exists()] == []
 

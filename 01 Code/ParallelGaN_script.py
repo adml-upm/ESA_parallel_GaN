@@ -2,8 +2,6 @@
 The base config and the run itself come from SimWorkflow, so defaults live in one place
 (the JSON files in configs/, or SimWorkflow.build_default_base_config). Works from any CWD.
 """
-import copy
-
 import SimWorkflow as W
 from ResultPlotting import (generate_sweep_plots, generate_sensitivity_heat_map,
                             generate_multiparam_heat_maps, plot_wfm_from_all_runs)
@@ -73,7 +71,7 @@ def plot_edges(explicit_wfms, skip_branches):
 
 
 if SIM_TYPE == 'sweep':
-    generate_sweep_plots(params_to_plot=result.params_to_plot, meas_res=copy.deepcopy(result.meas_res),
+    generate_sweep_plots(params_to_plot=result.params_to_plot, meas_res=dict(result.meas_res),
                          skip_branches=['x3', 'x4'], save_figs=SAVE_FIGS)
     plot_edges(explicit_wfms=['i_drain', 'v_gs'], skip_branches=[])
 elif SIM_TYPE == 'perturbation':

@@ -108,7 +108,7 @@ Put new logic in `SimWorkflow.py`, or in `LtSimConfiguration` / `ResultPlotting`
   - `meas_res` and `base_config` (`AUTO_ARGS`) are filled from the `StudyResult`.
   - Every other argument becomes a `PlotArg` (`multi` / `choice` / `bool` / `text`), with choices and defaults taken from the result. The GUI draws a widget per kind.
 - `launch_plot()` converts the values and calls the function:
-  - It deep-copies `meas_res`, because ResultPlotting pops the base run.
+  - It passes a shallow copy of `meas_res`, because ResultPlotting pops the base run.
   - It drops the base run for `plot_wfm_from_all_runs`.
   - It converts `skip_branches` to the format each function expects: substring `'x3_'` or int `3`.
   - It runs inside `chdir(REPO_ROOT)` so `save_figs` writes to `plots/`.
@@ -123,12 +123,14 @@ Put new logic in `SimWorkflow.py`, or in `LtSimConfiguration` / `ResultPlotting`
 - `traces`: every saved node, keyed by its expression.
 - `waveforms`: `time` plus the derived per-device `i_drain_i`, `v_gs_i`, `v_ds_i`, `Tj_i`. These are built only when their source traces were saved.
 
+`traces` and `waveforms` are read-only NumPy arrays, memory-mapped from one `temp/<run name>_<timestamp>.npy` per run (`_store_traces`), so large grids don't fill the RAM. `save_result` copies them into the `.pkl`. Results saved before this hold Python lists instead; plot code must accept both (`np.asarray`).
+
 Failed runs are dropped.
 
 **Gotchas.**
 
 - `run_study` registers `02 Simulations/00 ComonLibs` as an AscEditor library path. Without it, `gate_cell_V1.asy` is only found when the CWD is the repo root.
-- At startup, `SimGUI` and `ParallelGaN_script.py` call `clean_old_temp_files`, which deletes `.raw` and `.lib` files in `temp/` older than `TEMP_MAX_AGE_DAYS` (14). Saved studies in `results/` are never deleted.
+- At startup, `SimGUI` and `ParallelGaN_script.py` call `clean_old_temp_files`, which deletes `.raw`, `.npy` and `.lib` files in `temp/` older than `TEMP_MAX_AGE_DAYS` (14). Saved studies in `results/` are never deleted.
 - `validate_base_config` checks that every `dev_<i>` has a `.subckt` in the library, so a missing model is reported before anything runs.
 - `run_study` also `chdir`s to the repo root while it runs. That changes the CWD of the whole process.
 - Every LTspice run uses all CPU threads. `PARALLEL_SIMS = cpu_count // 4` (8 on 32 threads). At 16, runs slowed from ~3 s to over 30 s and were killed by `SIM_TIMEOUT_S`.

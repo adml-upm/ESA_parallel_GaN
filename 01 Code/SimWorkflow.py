@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 from PyLTSpice import SimRunner, AscEditor, RawRead, LTspice
 from PyLTSpice.log.ltsteps import LTSpiceLogReader
 from spicelib.editor.base_editor import scan_eng
@@ -43,9 +44,10 @@ TOTAL_DRAWN_DEVICES = 10  # HEMT branches drawn in ParGan_V4.asc
 # Measured on 32 threads (10x10 grid): 16 parallel 67 s (longest run 20-39 s), 8 parallel 75 s (longest 5.5 s).
 PARALLEL_SIMS = max(1, (os.cpu_count() or 4) // 4)
 SIM_TIMEOUT_S = 30  # default per-run timeout; the GUI can override it per study
-# clean_old_temp_files: LTspice waveforms (.raw) and per-run model copies (.lib) in temp/ older than this are deleted
+# clean_old_temp_files: LTspice waveforms (.raw), stored run traces (.npy) and per-run model copies (.lib) in temp/
+# older than this are deleted
 TEMP_MAX_AGE_DAYS = 14
-TEMP_CLEAN_SUFFIXES = ('.raw', '.lib')
+TEMP_CLEAN_SUFFIXES = ('.raw', '.npy', '.lib')
 
 # Traces inside each hemt_cell instance X{i}; not visible as FLAGs in the top-level .asc
 HEMT_CELL_TRACES = ('I(X{i}:L_drain)', 'V(X{i}:hemt_s_nols)')
@@ -59,7 +61,7 @@ _DERIVED_SOURCES = {'i_drain': ('I(X{i}:L_drain)',),
 
 # ==================== Startup cleanup ====================
 def clean_old_temp_files() -> int:
-    """Delete the .raw and .lib files directly in temp/ last written more than TEMP_MAX_AGE_DAYS ago.
+    """Delete the .raw, .npy and .lib files directly in temp/ last written more than TEMP_MAX_AGE_DAYS ago.
     Called once when SimGUI or ParallelGaN_script starts. Files in use are skipped.
     Saved studies in results/ are not touched. returns: number of files deleted."""
     if not OUTPUT_DIR.is_dir():
@@ -74,7 +76,7 @@ def clean_old_temp_files() -> int:
         except OSError:
             continue  # open in LTspice or already gone
     if deleted:
-        print(f"Deleted {deleted} .raw/.lib files older than {TEMP_MAX_AGE_DAYS} days from {OUTPUT_DIR}")
+        print(f"Deleted {deleted} .raw/.npy/.lib files older than {TEMP_MAX_AGE_DAYS} days from {OUTPUT_DIR}")
     return deleted
 
 
@@ -371,9 +373,14 @@ def export_meas_csv(result: StudyResult, path):
 
 
 def save_result(result: StudyResult, path):
-    """Pickle a StudyResult so its plots can be redone without simulating again."""
+    """Pickle a StudyResult so its plots can be redone without simulating again.
+    The traces are copied into the file, so it does not depend on the .npy files in temp/."""
+    data = {f.name: getattr(result, f.name) for f in dataclasses.fields(result)}
+    data['meas_res'] = {run: {k: {n: np.array(v) for n, v in val.items()} if k in ('traces', 'waveforms') else val
+                              for k, val in entry.items()}
+                        for run, entry in result.meas_res.items()}
     with open(path, 'wb') as f:
-        pickle.dump(dataclasses.asdict(result), f)
+        pickle.dump(data, f)
 
 
 def load_result(path) -> StudyResult:
@@ -473,10 +480,12 @@ def _run_study(sim_path, base_config, traces, study, on_progress, stop_event, ti
     _report()
     sims_done = time.time()
 
+    study_stamp = time.strftime('%Y%m%d_%H%M%S')  # own file names: an earlier result may still have its files open
     for raw, log in runner:
         if raw is None or log is None or log.stem not in meas_res:
             continue
-        _collect_results(meas_res[log.stem], raw, log, traces, sim_config.N_devices)
+        _collect_results(meas_res[log.stem], raw, log, traces, sim_config.N_devices,
+                         npy_path=OUTPUT_DIR / f'{log.stem}_{study_stamp}.npy')
     meas_res = {k: v for k, v in meas_res.items() if 'meas results' in v}  # drop failed sims
 
     run_times = [t.stop_time - t.start_time for t in runner.completed_tasks
@@ -496,11 +505,17 @@ def _run_study(sim_path, base_config, traces, study, on_progress, stop_event, ti
     return result
 
 
-def _collect_results(entry: dict, raw, log, traces: list[str], n_devices: int):
+def _store_traces(arrays: dict, npy_path) -> dict:
+    """Write equally long 1D arrays as the rows of one .npy file and return them memory-mapped (read-only):
+    they behave like normal arrays, but are only read from disk when used."""
+    np.save(npy_path, np.array(list(arrays.values()), dtype=float))
+    return dict(zip(arrays, np.load(npy_path, mmap_mode='r')))
+
+
+def _collect_results(entry: dict, raw, log, traces: list[str], n_devices: int, npy_path):
     raw_data = RawRead(raw)
-    saved = {t: list(raw_data.get_trace(t)) for t in traces}
-    entry['traces'] = saved
-    waveforms = {'time': raw_data.get_axis()}
+    saved = {t: np.asarray(raw_data.get_trace(t)) for t in traces}
+    waveforms = {'time': np.asarray(raw_data.get_axis())}
     for i in range(1, n_devices + 1):
         src = {name: [s.format(i=i) for s in srcs] for name, srcs in _DERIVED_SOURCES.items()}
         if all(s in saved for s in src['i_drain']):
@@ -508,10 +523,13 @@ def _collect_results(entry: dict, raw, log, traces: list[str], n_devices: int):
         for name in ('v_gs', 'v_ds'):
             if all(s in saved for s in src[name]):
                 pos, neg = (saved[s] for s in src[name])
-                waveforms[f'{name}_{i}'] = [p - n for p, n in zip(pos, neg)]
+                waveforms[f'{name}_{i}'] = pos - neg
         if all(s in saved for s in src['Tj']):
             waveforms[f'Tj_{i}'] = saved[src['Tj'][0]]
-    entry['waveforms'] = waveforms
+    stored = _store_traces({**{('traces', k): v for k, v in saved.items()},
+                            **{('waveforms', k): v for k, v in waveforms.items()}}, npy_path)
+    for group in ('traces', 'waveforms'):
+        entry[group] = {name: arr for (g, name), arr in stored.items() if g == group}
 
     log_data = LTSpiceLogReader(log)
     meas = {k: v for k, v in log_data.dataset.items() if not k.endswith(('_to', '_from', '_at'))}
@@ -661,7 +679,7 @@ def launch_plot(result: StudyResult, plot_name: str, values: dict):
     if 'params_to_plot' in kwargs and not kwargs['params_to_plot']:
         raise ValueError("Select at least one parameter in params_to_plot")
 
-    meas_res = copy.deepcopy(result.meas_res)  # ResultPlotting pops the base run from the dict
+    meas_res = dict(result.meas_res)  # ResultPlotting pops the base run from the dict
     if spec.name == 'plot_wfm_from_all_runs':
         # Runs are labelled by their first changed param, so the base run is left out
         meas_res = {k: v for k, v in meas_res.items() if v['config_changes']}
