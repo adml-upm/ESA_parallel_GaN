@@ -328,43 +328,41 @@ def plot_wfm_from_all_runs(meas_res, explicit_wfms=[], skip_branches=None, base_
         for suffix in sorted(set(wfm.split('_')[-1] for wfm in grouped_waveforms))
     }
     sorted_suffixes = sorted(suffix_groups, key=lambda x: int(x) if x.isdigit() else x)
+    if not sorted_suffixes:
+        raise ValueError("No waveforms left to plot")
 
     # Determine subplot layout
     n_cols, n_rows = len(sorted_suffixes), max(len(suffix_groups[suffix]) for suffix in sorted_suffixes)
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols + 1.5, 4 * n_rows), sharex=True, sharey=False,
-                             layout='constrained')
-    axes = np.atleast_2d(axes)
+                             layout='constrained', squeeze=False)  # keeps axes 2D with a single row or column
 
     # Plot waveforms
     for col, suffix in enumerate(sorted_suffixes):
         for row, wfm_name in enumerate(suffix_groups[suffix]):
             ax = axes[row, col]
             
-            if edge == 'rise' and base_config is not None:
-                ti = base_config[f"Vdrive_delay_{col+1}"] + base_config[f"T_sw_{col+1}"]
-                tf = ti + 100e-9  # 100 ns after rising starts
-            elif edge == 'fall':
-                list_of_key = [f"Vdrive_delay_{col+1}", f"T_sw_{col+1}", f"tdrv_rise_{col+1}"]
-                ti = sum([base_config[k] for k in list_of_key]) + base_config[f"D_on_{col+1}"]*base_config[f"T_sw_{col+1}"]
-                tf = ti + 100e-9  # 100 ns after falling starts
-            else:
-                pass  # Full scale
-                
+            # Timing of the plotted device (the column number differs from it when branches are skipped)
+            _, t_window, _, _ = _edge_window(base_config, suffix, edge)
+
             y_min, y_max = float('inf'), float('-inf')
             for sim_name, param_changes, wfm_time, wfm_data in grouped_waveforms[wfm_name]:
                 # All changed params, so 2-param runs show both values; the base run has none
                 changes_str = ', '.join(f"{friendly_name(k)}={short_eng(v)}" for k, v in param_changes.items())
                 plot_label = f"Sim: {sim_name.split('_')[-1]} {changes_str or 'base'}"
                 ax.plot(np.array(wfm_time), wfm_data, label=plot_label)
-                y_min = min(min(np.array(wfm_data)[(np.array(wfm_time) >= ti) & (np.array(wfm_time) <= tf)]), y_min)
-                y_max = max(max(np.array(wfm_data)[(np.array(wfm_time) >= ti) & (np.array(wfm_time) <= tf)]), y_max)
-            ax.set_xlim(ti if ti is not None else None, tf if tf is not None else None)
+                t = np.asarray(wfm_time)
+                in_window = (t >= t_window[0]) & (t <= t_window[1]) if t_window else slice(None)
+                y = np.asarray(wfm_data)[in_window]
+                y_min, y_max = min(y.min(), y_min), max(y.max(), y_max)
+            if t_window:
+                ax.set_xlim(*t_window)
+                ax.set_xticks(ax.get_xticks())  # Keep the same tick positions
+                ax.set_xticklabels([round((tick - ax.get_xticks()[0]) * 1e9, 1) for tick in ax.get_xticks()])  # Convert to ns and subtract offset
+            else:  # Full simulation
+                ax.xaxis.set_major_formatter(lambda t, _: f'{t * 1e6:g}')
+            ax.set_title(wfm_name)
             if row == n_rows - 1:
-                ax.set(title=wfm_name, xlabel='Time [ns]')  # Only set xlabel for bottom row
-            else:
-                ax.set(title=wfm_name)
-            ax.set_xticks(ax.get_xticks())  # Keep the same tick positions
-            ax.set_xticklabels([round((tick - ax.get_xticks()[0]) * 1e9, 1) for tick in ax.get_xticks()])  # Convert to ns and subtract offset
+                ax.set_xlabel(f"Time [{'ns' if t_window else 'µs'}]")  # Only set xlabel for bottom row
             
             ax.grid(True)
             ax.set_ylabel(labeltexts[wfm_name[0].lower()])

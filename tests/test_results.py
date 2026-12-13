@@ -263,14 +263,7 @@ def test_launch_plot_shows_figures_and_keeps_results(make_config, shown, plot_na
     assert_same(before, vars(result))
 
 
-ONE_DEVICE_CRASH = pytest.mark.xfail(
-    strict=True, raises=IndexError,
-    reason="plot_wfm_from_all_runs crashes with one device left and two or more waveform types")
-
-
-@pytest.mark.parametrize('plot_name, sim_type', [
-    pytest.param(*case, marks=ONE_DEVICE_CRASH) if case[0] == 'plot_wfm_from_all_runs' else case
-    for case in PLOT_CASES])
+@pytest.mark.parametrize('plot_name, sim_type', PLOT_CASES)
 def test_launch_plot_with_a_skipped_device(make_config, shown, plot_name, sim_type):
     result = fake_result(make_config, sim_type)
     before = snapshot(result)
@@ -288,17 +281,12 @@ def test_waveforms_of_all_runs_with_a_skipped_device_and_one_waveform(make_confi
     assert_same(before, vars(result))
 
 
-@pytest.mark.xfail(strict=True, raises=UnboundLocalError,
-                   reason="plot_wfm_from_all_runs(edge=None), its default, never sets the time window")
 def test_waveforms_of_all_runs_without_an_edge_zoom(make_config, shown):
     meas_res = fake_result(make_config, 'sweep').meas_res
     del meas_res['ParGan_V4_sim_1']
     RP.plot_wfm_from_all_runs(meas_res, explicit_wfms=['i_drain'], skip_branches=[], save_figs=False)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="plot_wfm_from_all_runs takes the edge window from the column number, not the device, "
-                          "so skipping device 1 zooms device 2 with device 1's timing")
 def test_edge_zoom_uses_the_timing_of_the_plotted_device(make_config, shown):
     result = fake_result(make_config, 'sweep')
     result.base_config.update({'Vdrive_delay_1': 1e-9, 'Vdrive_delay_2': 501e-9, 'T_sw_1': 10e-6, 'T_sw_2': 10e-6})
