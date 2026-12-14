@@ -1,0 +1,22 @@
+{
+  "N_devices": 1,
+  "dev_1": "IGC033S101_L3",
+  "Vin": 48,
+  "Iout": 20,
+  "Tcase": 100,
+  "dutyCycle": 0.5,
+  "freq": "100k",
+  "tdead": "0.1u",
+  "R_Board_Vin": "1m",
+  "R_Board_GND": "1m",
+  "R_SW": "1m",
+  "R_Load": "{Vin*dutyCycle/Iout}",
+  "R_drain_HS": "1u",
+  "R_drain_LS": "1u",
+  "R_Driver_PU": 4.7,
+  "R_Driver_PD": 0.5,
+  "R_g_HS": "1m",
+  "R_g_LS": "1m",
+  "R_thermal": 15,
+  "CSI": "0.2n"
+}
