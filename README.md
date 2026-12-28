@@ -28,6 +28,7 @@ The folders are numbered and contain spaces, so quote paths in the shell.
 | `03 PC GUI/` | Tkinter GUI that talks to the STM32 board |
 | `04 STM32 Code/` | STM32CubeIDE projects. `02 PWM and ADC/Micro_buck` is the current firmware; `01 Debug Tries` is an early test project |
 | `05 Oscilloscope Waveform Extractor/` | MXO44 waveform grabber |
+| `tests/` | Automatic checks (pytest) of the Python code and the serial protocol |
 | `temp/`, `plots/`, `results/` | Generated output (gitignored): netlists and `.raw` files, saved figures, saved studies |
 
 ## Setup
@@ -88,9 +89,10 @@ suffix (`R_drain_1`, `R_drain_2`, …). Values are plain SI numbers.
 | `gm_Tc_i` (`aITc`), `Rds_on_Tc_i` (`arTc`), `Vgs_th_Tc_i` (`k2Tc`) | Temperature coefficients of the EPC2305 model |
 
 The EPC model parameters are stored in the JSON files under their SPICE names (in brackets above).
-The GUI and the plots show the friendly names. When a model parameter of one device is changed,
-the code writes a modified copy of the EPC2305 subcircuit for that device into `temp/`. The library
-in `00 ComonLibs` is never edited.
+The GUI and the plots show the friendly names. In every run, each device simulates its own
+copy of the EPC2305 subcircuit, written to `temp/` with the values from the configuration, so the
+configuration always overrides the library. If you change `dev_i` to another part, change that
+device's model parameters too. The library in `00 ComonLibs` is never edited.
 
 ## How to run a study
 
@@ -114,7 +116,7 @@ Work through the five numbered sections from top to bottom:
 3. **Nodes to save.** These waveforms are kept in the results. *Select defaults* picks the ones the waveform plots need. The traces the measurements need are always saved.
 4. **Study.** Pick the study type and add the parameters to vary:
    - *Sweep*: each parameter goes from *Start* to *Stop* in *Points* steps (tick *Log* for log spacing), one parameter at a time.
-   - *Perturbation*: each parameter is changed by its *Tolerance* (relative or absolute), one at a time. This shows which parameters the current sharing is most sensitive to.
+   - *Perturbation*: each parameter is simulated a bit above and a bit below its base value, one at a time. All of them move by the same percentage (*Perturb all by ±*, 5% by default), so their effects can be compared. The *Tolerance* of each parameter (relative or absolute) doesn't change the runs: it only weights the results in the plots. The prefilled tolerances are mostly guesses, so replace them with real data before relying on the weighted ranking. Parameters with base value 0 can't be perturbed.
    - *2-param sweep*: every combination of the two parameters' sweep points.
 5. **Run.** Starts the batch and shows the progress. *Indiv. sim. Timeout [s]* caps the time of each LTspice run (30 s by default). *Stop* stops launching new simulations. Runs already started finish, and their results are kept.
 
@@ -129,8 +131,8 @@ When the run finishes, the GUI switches to the Plots tab.
   | Study | Plots |
   |---|---|
   | Sweep | Measurements vs swept parameter; waveforms of all runs at the turn-on or turn-off edge |
-  | Perturbation | Sensitivity heat map; % variation bar plots; waveforms of all runs |
-  | 2-param sweep | One heat map per device over the parameter grid (optionally as the difference to the base run); waveforms coloured by both parameters (click a curve to highlight that run); a 3D waterfall of the waveforms |
+  | Perturbation | Normalized sensitivity heat map (% change of the output per 1% change of the parameter; tick `weight_by_tolerance` for the expected change over each tolerance); % variation bar plots; waveforms of all runs |
+  | 2-param sweep | One heat map per device over the parameter grid (optionally as the difference to the base run, absolute or in %); waveforms coloured by both parameters (click a curve to highlight that run); a 3D waterfall of the waveforms |
 
 - After a 2-param sweep, a table of all measurements is also written to
   `results/<schematic>_multiparam_<timestamp>.csv`.
@@ -147,11 +149,24 @@ python "01 Code/ParallelGaN_script.py"
 
 Set `RESULT_FILE` to save the results, so you can open them in the GUI's Plots tab later.
 
+### Temporary files
+
+Starting the GUI or the script deletes `.raw`, `.npy` and `.lib` files in `temp/` older than 14 days.
+Studies saved in `results/` are never deleted.
+
 ### Performance
 
 Each LTspice run uses all CPU threads, so the code runs only `cpu_count / 4` simulations at a time
 (8 on a 32-thread machine). With more, runs slow down sharply and hit the timeout. A 4-device run
 normally takes a few seconds.
+
+## Tests
+
+```powershell
+python -m pytest tests
+```
+
+The tests need neither the board nor LTspice. Add `--ltspice` to also run the one that starts LTspice.
 
 ## Analytical models (`01 Code`)
 

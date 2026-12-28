@@ -15,3 +15,6 @@ pyserial>=3.5
 
 # Scope waveform grabber (05 Oscilloscope Waveform Extractor)
 RsInstrument>=1.124
+
+# Tests (tests/): python -m pytest tests
+pytest>=9.2

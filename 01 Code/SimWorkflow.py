@@ -20,13 +20,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 from PyLTSpice import SimRunner, AscEditor, RawRead, LTspice
 from PyLTSpice.log.ltsteps import LTSpiceLogReader
 from spicelib.editor.base_editor import scan_eng
 
 from SimConfiguration import LtSimConfiguration
 from ResultPlotting import (generate_sweep_plots, generate_perturbation_barplots,
-                            generate_perturbation_heat_map, generate_multiparam_heat_maps,
+                            generate_sensitivity_heat_map, generate_multiparam_heat_maps,
                             plot_wfm_from_all_runs, plot_wfm_2param, plot_wfm_2param_3d, friendly_name)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -37,12 +38,16 @@ RESULTS_DIR = REPO_ROOT / "results"
 LIB_DIR = REPO_ROOT / "02 Simulations" / "00 ComonLibs"
 
 SIM_TYPES = ('sweep', 'perturbation', 'multiparam')
-PERTURB_MODES = ('rel', 'abs')
+PERTURB_MODES = ('rel', 'abs')  # how a tolerance is given: p.u. of the base value, or in the parameter's unit
 TOTAL_DRAWN_DEVICES = 10  # HEMT branches drawn in ParGan_V4.asc
 # Each LTspice run uses every CPU thread, so too many parallel runs thrash and hit SIM_TIMEOUT_S.
 # Measured on 32 threads (10x10 grid): 16 parallel 67 s (longest run 20-39 s), 8 parallel 75 s (longest 5.5 s).
 PARALLEL_SIMS = max(1, (os.cpu_count() or 4) // 4)
 SIM_TIMEOUT_S = 30  # default per-run timeout; the GUI can override it per study
+# clean_old_temp_files: LTspice waveforms (.raw), stored run traces (.npy) and per-run model copies (.lib) in temp/
+# older than this are deleted
+TEMP_MAX_AGE_DAYS = 14
+TEMP_CLEAN_SUFFIXES = ('.raw', '.npy', '.lib')
 
 # Traces inside each hemt_cell instance X{i}; not visible as FLAGs in the top-level .asc
 HEMT_CELL_TRACES = ('I(X{i}:L_drain)', 'V(X{i}:hemt_s_nols)')
@@ -52,6 +57,27 @@ _DERIVED_SOURCES = {'i_drain': ('I(X{i}:L_drain)',),
                     'v_gs': ('V(G{i})', 'V(S{i})'),
                     'v_ds': ('V(D{i})', 'V(S{i})'),
                     'Tj': ('V(Tj{i})',)}
+
+
+# ==================== Startup cleanup ====================
+def clean_old_temp_files() -> int:
+    """Delete the .raw, .npy and .lib files directly in temp/ last written more than TEMP_MAX_AGE_DAYS ago.
+    Called once when SimGUI or ParallelGaN_script starts. Files in use are skipped.
+    Saved studies in results/ are not touched. returns: number of files deleted."""
+    if not OUTPUT_DIR.is_dir():
+        return 0
+    cutoff = time.time() - TEMP_MAX_AGE_DAYS * 24 * 3600
+    deleted = 0
+    for path in OUTPUT_DIR.iterdir():
+        try:
+            if path.suffix.lower() in TEMP_CLEAN_SUFFIXES and path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                deleted += 1
+        except OSError:
+            continue  # open in LTspice or already gone
+    if deleted:
+        print(f"Deleted {deleted} .raw/.npy/.lib files older than {TEMP_MAX_AGE_DAYS} days from {OUTPUT_DIR}")
+    return deleted
 
 
 # ==================== Base configuration ====================
@@ -130,6 +156,46 @@ def param_unit(key: str) -> str:
     return PARAM_UNITS.get(key) or PARAM_UNITS.get(re.sub(r'_\d+$', '', key), '')
 
 
+# Realistic ± spread between paralleled branches, keyed like PARAM_UNITS: (amount, 'rel' | 'abs').
+# Used to weight the sensitivities of a perturbation study; it does not change what is simulated.
+# Only R_g is a known figure. Everything marked 'guess' is a starting point to replace with
+# datasheet, supplier or measured data.
+DEFAULT_TOLERANCES = {
+    'R_g': (0.01, 'rel'),                # standard 1% chip resistor
+    'k2': (0.10, 'rel'),                 # guess. Datasheet VGS(th) limits are far wider: 0.8 / 1.1 / 2.5 V
+    'rpara': (0.15, 'rel'),              # guess. Datasheet RDS(on): 2.2 typ, 3.0 mΩ max (+36%)
+    'A1': (0.10, 'rel'),                 # guess
+    'k3': (0.10, 'rel'),                 # guess
+    'rg_value': (0.20, 'rel'),           # guess. Datasheet gives only 0.5 Ω typ
+    'aITc': (0.10, 'rel'),               # guess
+    'arTc': (0.10, 'rel'),               # guess
+    'k2Tc': (0.10, 'rel'),               # guess
+    'Q_Tj': (10, 'abs'),                 # guess: 10 °C between devices
+    'L_drain': (0.20, 'rel'),            # guess: layout asymmetry, as for the other L and R below
+    'L_source': (0.20, 'rel'),           # guess
+    'L_common_source': (0.20, 'rel'),    # guess
+    'Lg_uncommon': (0.20, 'rel'),        # guess
+    'R_drain': (0.20, 'rel'),            # guess
+    'R_source': (0.20, 'rel'),           # guess
+    'R_pcb_branch': (0.20, 'rel'),       # guess
+    'R_driver': (0.20, 'rel'),           # guess
+    'Vdrv_on': (0.02, 'rel'),            # guess: regulated gate supply
+    'Vdrv_off': (0.05, 'abs'),           # guess
+    'Vdrive_delay': (0.5e-9, 'abs'),     # guess: skew between driver channels
+    'tdrv_rise': (0.20, 'rel'),          # guess
+    'tdrv_fall': (0.20, 'rel'),          # guess
+    'T_sw': (1e-4, 'rel'),               # guess: crystal, 100 ppm
+    'D_on': (0.01, 'rel'),               # guess
+    'V_DC': (0.05, 'rel'),               # guess: operating point, not a mismatch
+    'I_DC': (0.05, 'rel'),               # guess: operating point, not a mismatch
+}
+
+
+def default_tolerance(name: str) -> tuple[float, str]:
+    """(amount, 'rel' | 'abs') for a config key or display name; 10% when the parameter is not listed."""
+    return DEFAULT_TOLERANCES.get(re.sub(r'_\d+$', '', config_key(name)), (0.10, 'rel'))
+
+
 def config_key(name: str) -> str:
     """Inverse of display_name: 'Vgs_th_1' -> 'k2_1'. Other names are returned unchanged."""
     base, _, idx = name.rpartition('_')
@@ -171,6 +237,7 @@ def validate_base_config(cfg: dict):
     if missing:
         raise ValueError(f"Config has no entries for: {', '.join(missing[:5])}"
                          f"{'...' if len(missing) > 5 else ''}. Load a config made for {n} devices.")
+    LtSimConfiguration().check_hemt_models([cfg[f'dev_{i}'] for i in range(1, n + 1) if f'dev_{i}' in cfg])
     zero_r = [k for k, v in cfg.items() if param_unit(k) == 'Ω' and v == 0]
     if zero_r:
         raise ValueError(f"LTspice rejects 0 Ω resistors: {', '.join(zero_r)}. Use a small value such as 1m.")
@@ -224,14 +291,14 @@ def default_saved_traces(n_devices: int) -> list[str]:
 class Study:
     sim_type: str
     sweeps: list = field(default_factory=list)          # [(param, start, stop, points, log_space)]
-    perturbations: list = field(default_factory=list)   # [(param, amount, 'rel'|'abs')]
-    k_perturb: float = 0.1
+    perturbations: list = field(default_factory=list)   # [(param, tolerance, 'rel'|'abs')]
+    k_perturb: float = 0.05   # every perturbed parameter is simulated at base * (1 ± k_perturb)
 
 
-def build_study(sim_type: str, rows: list[dict], k_perturb_text: str = '0.1') -> Study:
+def build_study(sim_type: str, rows: list[dict], k_perturb_text: str = '0.05') -> Study:
     """rows (raw GUI text): sweep/multiparam -> {param, start, stop, points, log};
-    perturbation -> {param, amount, mode}. param may be a display name ('Vgs_th_1');
-    the Study stores config keys ('k2_1')."""
+    perturbation -> {param, amount, mode}, where amount is the tolerance used for weighting.
+    param may be a display name ('Vgs_th_1'); the Study stores config keys ('k2_1')."""
     if sim_type not in SIM_TYPES:
         raise ValueError(f"Unknown simulation type '{sim_type}'")
     rows = [r for r in rows if r.get('param')]
@@ -242,7 +309,14 @@ def build_study(sim_type: str, rows: list[dict], k_perturb_text: str = '0.1') ->
     if sim_type == 'multiparam' and len(rows) != 2:
         raise ValueError("2-param study needs exactly two parameters")
 
-    study = Study(sim_type=sim_type, k_perturb=_parse_number(k_perturb_text))
+    study = Study(sim_type=sim_type)
+    if sim_type == 'perturbation':
+        try:
+            study.k_perturb = _parse_number(k_perturb_text)
+        except (ValueError, TypeError):
+            raise ValueError(f"Perturbation '{k_perturb_text}' is not a number")
+        if not 0 < study.k_perturb < 1:
+            raise ValueError("Perturbation must be between 0 and 1 p.u., e.g. 0.05 for ±5%")
     for r in rows:
         param = config_key(r['param'])
         try:
@@ -279,6 +353,7 @@ class StudyResult:
     read_s: float = 0.0
     stopped: bool = False   # True if the user stopped the batch early
     sim_path: str = ''
+    tolerances: dict = field(default_factory=dict)  # perturbation study: {param: ± tolerance in p.u. of |base|}
     meas_csv: str = ''      # measurement table written after a 2-param study (export_meas_csv)
 
 
@@ -298,9 +373,14 @@ def export_meas_csv(result: StudyResult, path):
 
 
 def save_result(result: StudyResult, path):
-    """Pickle a StudyResult so its plots can be redone without simulating again."""
+    """Pickle a StudyResult so its plots can be redone without simulating again.
+    The traces are copied into the file, so it does not depend on the .npy files in temp/."""
+    data = {f.name: getattr(result, f.name) for f in dataclasses.fields(result)}
+    data['meas_res'] = {run: {k: {n: np.array(v) for n, v in val.items()} if k in ('traces', 'waveforms') else val
+                              for k, val in entry.items()}
+                        for run, entry in result.meas_res.items()}
     with open(path, 'wb') as f:
-        pickle.dump(dataclasses.asdict(result), f)
+        pickle.dump(data, f)
 
 
 def load_result(path) -> StudyResult:
@@ -315,11 +395,17 @@ def _configure(sim_config: LtSimConfiguration, study: Study):
     sim_config.default_k_perturb = study.k_perturb
     for param, start, stop, points, log_space in study.sweeps:
         sim_config.add_param_sweep_with_range(param, [start, stop], m_points=points, log_space=log_space)
-    for param, amount, mode in study.perturbations:
-        if mode == 'rel':
-            sim_config.add_param_perturbation(param, perturb_rel=amount)
-        else:
-            sim_config.add_param_perturbation(param, perturb_abs=amount)
+    for param, _, _ in study.perturbations:
+        if sim_config.base_cnfg_dict.get(config_key(param)) == 0:
+            raise ValueError(f"{display_name(param)} is 0 in the base config, so it has no ±% perturbation. "
+                             f"Give it a non-zero base value or study it with a sweep.")
+        sim_config.add_param_perturbation(param, perturb_rel=study.k_perturb)
+
+
+def _relative_tolerances(study: Study, base_config: dict) -> dict:
+    """{config key: ± tolerance in p.u. of |base value|} of the perturbed parameters."""
+    keys = {config_key(param): (amount, mode) for param, amount, mode in study.perturbations}
+    return {k: amount if mode == 'rel' else amount / abs(base_config[k]) for k, (amount, mode) in keys.items()}
 
 
 def parse_timeout(text: str) -> float:
@@ -394,10 +480,12 @@ def _run_study(sim_path, base_config, traces, study, on_progress, stop_event, ti
     _report()
     sims_done = time.time()
 
+    study_stamp = time.strftime('%Y%m%d_%H%M%S')  # own file names: an earlier result may still have its files open
     for raw, log in runner:
         if raw is None or log is None or log.stem not in meas_res:
             continue
-        _collect_results(meas_res[log.stem], raw, log, traces, sim_config.N_devices)
+        _collect_results(meas_res[log.stem], raw, log, traces, sim_config.N_devices,
+                         npy_path=OUTPUT_DIR / f'{log.stem}_{study_stamp}.npy')
     meas_res = {k: v for k, v in meas_res.items() if 'meas results' in v}  # drop failed sims
 
     run_times = [t.stop_time - t.start_time for t in runner.completed_tasks
@@ -407,7 +495,8 @@ def _run_study(sim_path, base_config, traces, study, on_progress, stop_event, ti
                          params_to_plot=list(sim_config.params_to_plot), k_perturb=study.k_perturb,
                          ok=runner.okSim, failed=runner.failSim, total=total, elapsed_s=end - start,
                          sim_s=sims_done - start, longest_sim_s=max(run_times, default=0.0),
-                         read_s=end - sims_done, stopped=stopped, sim_path=str(sim_path))
+                         read_s=end - sims_done, stopped=stopped, sim_path=str(sim_path),
+                         tolerances=_relative_tolerances(study, base_config))
     if study.sim_type == 'multiparam' and meas_res:
         RESULTS_DIR.mkdir(exist_ok=True)
         csv_path = RESULTS_DIR / f"{Path(sim_path).stem}_multiparam_{time.strftime('%Y%m%d_%H%M%S')}.csv"
@@ -416,11 +505,17 @@ def _run_study(sim_path, base_config, traces, study, on_progress, stop_event, ti
     return result
 
 
-def _collect_results(entry: dict, raw, log, traces: list[str], n_devices: int):
+def _store_traces(arrays: dict, npy_path) -> dict:
+    """Write equally long 1D arrays as the rows of one .npy file and return them memory-mapped (read-only):
+    they behave like normal arrays, but are only read from disk when used."""
+    np.save(npy_path, np.array(list(arrays.values()), dtype=float))
+    return dict(zip(arrays, np.load(npy_path, mmap_mode='r')))
+
+
+def _collect_results(entry: dict, raw, log, traces: list[str], n_devices: int, npy_path):
     raw_data = RawRead(raw)
-    saved = {t: list(raw_data.get_trace(t)) for t in traces}
-    entry['traces'] = saved
-    waveforms = {'time': raw_data.get_axis()}
+    saved = {t: np.asarray(raw_data.get_trace(t)) for t in traces}
+    waveforms = {'time': np.asarray(raw_data.get_axis())}
     for i in range(1, n_devices + 1):
         src = {name: [s.format(i=i) for s in srcs] for name, srcs in _DERIVED_SOURCES.items()}
         if all(s in saved for s in src['i_drain']):
@@ -428,10 +523,13 @@ def _collect_results(entry: dict, raw, log, traces: list[str], n_devices: int):
         for name in ('v_gs', 'v_ds'):
             if all(s in saved for s in src[name]):
                 pos, neg = (saved[s] for s in src[name])
-                waveforms[f'{name}_{i}'] = [p - n for p, n in zip(pos, neg)]
+                waveforms[f'{name}_{i}'] = pos - neg
         if all(s in saved for s in src['Tj']):
             waveforms[f'Tj_{i}'] = saved[src['Tj'][0]]
-    entry['waveforms'] = waveforms
+    stored = _store_traces({**{('traces', k): v for k, v in saved.items()},
+                            **{('waveforms', k): v for k, v in waveforms.items()}}, npy_path)
+    for group in ('traces', 'waveforms'):
+        entry[group] = {name: arr for (g, name), arr in stored.items() if g == group}
 
     log_data = LTSpiceLogReader(log)
     meas = {k: v for k, v in log_data.dataset.items() if not k.endswith(('_to', '_from', '_at'))}
@@ -463,8 +561,10 @@ class PlotArg:
 PLOTS = [
     PlotSpec('generate_sweep_plots', 'Measurements vs swept parameter', generate_sweep_plots, ('sweep',),
              "One figure per swept parameter. Empty explicit_wfms = all measurements."),
-    PlotSpec('generate_perturbation_heat_map', 'Sensitivity heat map', generate_perturbation_heat_map,
-             ('perturbation',), "Only for HEMT model params (k2, A1, rpara, ...)."),
+    PlotSpec('generate_sensitivity_heat_map', 'Normalized sensitivity heat map', generate_sensitivity_heat_map,
+             ('perturbation',),
+             "S = % change of the output per 1% change of the parameter; weight_by_tolerance shows S x tolerance. "
+             "Strongest parameter on top. * = the + and - runs disagree (nonlinear), so treat S with care."),
     PlotSpec('generate_perturbation_barplots', '% variation bar plots', generate_perturbation_barplots,
              ('perturbation',), "One figure per perturbed run."),
     PlotSpec('generate_multiparam_heat_maps', 'Measurement heat maps over the 2-param grid',
@@ -481,7 +581,7 @@ PLOTS = [
              ('sweep', 'perturbation'),
              "Overlays derived per-device waveforms, base run excluded. Empty explicit_wfms = all."),
 ]
-AUTO_ARGS = ('meas_res', 'base_config')
+AUTO_ARGS = ('meas_res', 'base_config', 'tolerances')
 WAVEFORM_PLOTS = ('plot_wfm_from_all_runs', 'plot_wfm_2param', 'plot_wfm_2param_3d')  # take waveform names and int skip_branches
 
 
@@ -519,9 +619,9 @@ def plot_args(result: StudyResult, plot_name: str) -> list[PlotArg]:
                                 "Waveforms to plot (none = all)"))
         elif name == 'explicit_wfms':
             choices = _meas_names(result)
-            # A heat map figure per measurement adds up quickly, so preselect the main ones
+            # Heat maps of every measurement get crowded, so preselect the main ones
             default = ([m for m in ('e_on', 'e_off', 'cond_ratio') if m in choices]
-                       if spec.name == 'generate_multiparam_heat_maps' else [])
+                       if spec.name in ('generate_multiparam_heat_maps', 'generate_sensitivity_heat_map') else [])
             args.append(PlotArg(name, 'multi', default, choices, "Measurements to plot (none = all)"))
         elif name == 'skip_branches':
             args.append(PlotArg(name, 'multi', [], [str(i) for i in range(1, n_devices + 1)],
@@ -534,10 +634,15 @@ def plot_args(result: StudyResult, plot_name: str) -> list[PlotArg]:
             args.append(PlotArg(name, 'bool', False, help="Save PNGs to plots/ instead of opening windows"))
         elif name == 'delta_to_base':
             args.append(PlotArg(name, 'bool', False, help="Show each value minus the base (nominal) run"))
+        elif name == 'delta_percent':
+            args.append(PlotArg(name, 'bool', False, help="Show the difference as % of the base run (base = 0%)"))
         elif name == 'fill':
             args.append(PlotArg(name, 'bool', param.default, help="Shade translucent ribbons under the curves"))
         elif name == 'k_perturb':
-            args.append(PlotArg(name, 'text', str(result.k_perturb), help="Perturbation shown in the title (p.u.)"))
+            args.append(PlotArg(name, 'text', str(result.k_perturb), help="± perturbation of the runs (p.u.)"))
+        elif name == 'weight_by_tolerance':
+            args.append(PlotArg(name, 'bool', param.default,
+                                help="Show the expected % change at each parameter's tolerance, instead of S"))
         else:  # argument added to ResultPlotting later: plain text field
             default = '' if param.default is inspect.Parameter.empty else str(param.default)
             args.append(PlotArg(name, 'text', default))
@@ -573,13 +678,8 @@ def launch_plot(result: StudyResult, plot_name: str, values: dict):
 
     if 'params_to_plot' in kwargs and not kwargs['params_to_plot']:
         raise ValueError("Select at least one parameter in params_to_plot")
-    if spec.name == 'generate_perturbation_heat_map':
-        epc_params = LtSimConfiguration().inverse_epc_model_param_mapping
-        other = [p for p in kwargs['params_to_plot'] if p.rsplit('_', 1)[0] not in epc_params]
-        if other:
-            raise ValueError(f"Heat map only supports HEMT model params; use the bar plots for {other}")
 
-    meas_res = copy.deepcopy(result.meas_res)  # ResultPlotting pops the base run from the dict
+    meas_res = dict(result.meas_res)  # ResultPlotting pops the base run from the dict
     if spec.name == 'plot_wfm_from_all_runs':
         # Runs are labelled by their first changed param, so the base run is left out
         meas_res = {k: v for k, v in meas_res.items() if v['config_changes']}
@@ -587,7 +687,8 @@ def launch_plot(result: StudyResult, plot_name: str, values: dict):
         if not _waveform_names(result):
             raise ValueError(f"No waveforms were derived. Save the nodes they need, e.g. "
                              f"{', '.join(default_saved_traces(1))} for device 1")
-    if 'base_config' in inspect.signature(spec.func).parameters:
-        kwargs['base_config'] = result.base_config
+    for name in ('base_config', 'tolerances'):
+        if name in inspect.signature(spec.func).parameters:
+            kwargs[name] = getattr(result, name)
     with contextlib.chdir(REPO_ROOT):  # ResultPlotting saves into ./plots
         spec.func(meas_res=meas_res, **kwargs)
