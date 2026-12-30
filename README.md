@@ -1,6 +1,6 @@
 # ESA_parallel_GaN
 
-Private repo for an ESA study of **paralleled GaN HEMTs** (EPC2305, 150 V). The study asks how evenly
+Code for an ESA study of **paralleled GaN HEMTs** (EPC2305, 150 V). The study asks how evenly
 N devices placed in parallel share current, switching losses and junction temperature, and which
 device and layout parameters (threshold voltage, transconductance, gate loop, common-source
 inductance, …) make the sharing worse.
