@@ -107,8 +107,8 @@ def test_trace_names_exist_in_the_schematics(n, make_config, prepare, repo_root)
 
     result = prepare(make_config(n))
     names = (meas_traces(result.text) | saved_traces(result.text)
-             | {t.lower() for t in W.default_saved_traces(n)}
-             | {t.lower() for t in W.scan_asc_nodes(W.DEFAULT_SIM_PATH, n)})
+             | {t.lower() for t in W.default_saved_traces(make_config(n))}
+             | {t.lower() for t in W.scan_asc_nodes(W.V4_SIM_PATH, n)})
 
     unknown = []
     for name in sorted(names):
@@ -139,7 +139,7 @@ def test_meas_names_also_on_a_reused_netlist(n, make_config, prepare):
 
     cfg = result.sim_config._config_with({})
     result.sim_config.prepare_netlist_for_sim(new_cnfg=cfg, netlist=result.netlist, sim_index=2)
-    traces = W.default_saved_traces(n)
+    traces = W.default_saved_traces(make_config(n))
     result.sim_config.define_selective_saving({t: t for t in traces}, result.netlist)
     second = result.out_dir / 'second.asc'
     result.netlist.save_netlist(str(second))
@@ -251,9 +251,9 @@ def test_param_lines_match_the_config(make_config, prepare):
 
 # ---------------------------------------------------------------- node scan
 @pytest.mark.parametrize('n', DEVICE_COUNTS)
-def test_scan_asc_nodes_stops_at_n(n):
-    traces = W.scan_asc_nodes(W.DEFAULT_SIM_PATH, n)
-    assert set(W.default_saved_traces(n)) <= set(traces)
+def test_scan_asc_nodes_stops_at_n(n, make_config):
+    traces = W.scan_asc_nodes(W.V4_SIM_PATH, n)
+    assert set(W.default_saved_traces(make_config(n))) <= set(traces)
     indices = set()
     for trace in traces:
         match = re.search(r'\(X(\d+):', trace) or re.search(r'(\d+)\)$', trace)

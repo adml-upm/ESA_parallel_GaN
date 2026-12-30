@@ -44,7 +44,7 @@ def collect(monkeypatch, traces: dict, dataset: dict, n_devices: int) -> dict:
     monkeypatch.setattr(W, 'RawRead', FakeRaw)
     monkeypatch.setattr(W, 'LTSpiceLogReader', FakeLog)
     entry = {'config_changes': {}}
-    W._collect_results(entry, 'run.raw', 'run.log', list(traces), n_devices, npy_path=W.OUTPUT_DIR / 'run.npy')
+    W._collect_results(entry, 'run.raw', 'run.log', list(traces), range(1, n_devices + 1), npy_path=W.OUTPUT_DIR / 'run.npy')
     return entry
 
 
@@ -329,7 +329,7 @@ def test_clean_old_temp_files_deletes_only_old_raw_npy_and_lib():
 @pytest.mark.ltspice
 def test_two_device_sweep_in_ltspice(make_config):
     study = W.build_study('sweep', [{'param': 'R_g_1', 'start': '1', 'stop': '2', 'points': '2', 'log': False}])
-    result = W.run_study(W.DEFAULT_SIM_PATH, make_config(2), W.default_saved_traces(2), study, timeout_s=120)
+    result = W.run_study(W.V4_SIM_PATH, make_config(2), W.default_saved_traces(make_config(2)), study, timeout_s=120)
     assert (result.ok, result.failed, result.total) == (3, 0, 3)
     assert len(result.meas_res) == 3
     expected = {'x1_rms_i', 'x1_e_on', 'x1_e_off', 'x1_vds_pk', 'x1_vgs_pk', 'x1_maxtj_on', 'x1_maxtj_off',

@@ -8,13 +8,14 @@ import os
 from spicelib.editor.base_editor import format_eng, scan_eng
 import pandas as pd
 import seaborn as sns
-from SimConfiguration import LtSimConfiguration
+from SimConfiguration import LtSimConfiguration, configuration_for
 
 labeltexts = {
         'i': 'Current [A]',
         'v': 'Voltage [V]',
         'v_lv': 'Low Voltage [V]',
         't': 'Temperature [C]',
+        'p': 'Power Loss [W]',
     }
 
 _EPC_SPICE_TO_FRIENDLY = LtSimConfiguration().inverse_epc_model_param_mapping
@@ -36,7 +37,7 @@ def short_eng(value):
 def detect_spacing(values, tol=1e-12):
     arr = np.array(values, dtype=float)
     diffs = np.diff(arr)
-    ratios = arr[1:] / arr[:-1]
+    ratios = arr[1:] / arr[:-1] if np.all(arr[:-1]) else np.array([np.nan])
     if np.allclose(diffs, diffs[0], rtol=tol, atol=tol):
         return "linear"  # Linear spacing: diff should be ~constant  
     elif np.allclose(ratios, ratios[0], rtol=tol, atol=tol):
@@ -86,6 +87,7 @@ def generate_sweep_plots(params_to_plot, meas_res, explicit_wfms=[], skip_branch
             # '_v': (labeltexts['v'], 1),
             '_vds': (labeltexts['v'], 1),
             '_vgs': (labeltexts['v_lv'], 1),
+            '_p_loss': ('W', 1),
             '_e_': ('nJ', 1e9),
             '_e_on': ('nJ', 1e9),
             '_e_off': ('nJ', 1e9),
@@ -492,12 +494,11 @@ def generate_multiparam_heat_maps(params_to_plot, meas_res, explicit_wfms=[], sk
             plt.close()
 
 def _edge_window(base_config, dev, edge):
-    """(t_start, t_window, t_scale, t_unit) for a 100 ns zoom on the rise/fall edge of the 2nd period of
+    """(t_start, t_window, t_scale, t_unit) for a 100 ns zoom on the measured rise/fall gate edge of
     device dev, or the full simulation in µs when edge is None or base_config is missing."""
     if edge in ('rise', 'fall') and base_config is not None:
-        t_start = base_config[f"Vdrive_delay_{dev}"] + base_config[f"T_sw_{dev}"]
-        if edge == 'fall':
-            t_start += base_config[f"tdrv_rise_{dev}"] + base_config[f"D_on_{dev}"] * base_config[f"T_sw_{dev}"]
+        t_rise, t_fall = configuration_for(base_config).gate_edges(base_config, int(dev))
+        t_start = t_fall if edge == 'fall' else t_rise
         return t_start, (t_start, t_start + 100e-9), 1e9, 'ns'
     return 0.0, None, 1e6, 'µs'
 

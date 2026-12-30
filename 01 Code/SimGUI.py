@@ -25,6 +25,7 @@ SIM_TYPE_LABELS = {
     '2-param sweep (all combinations)': 'multiparam',
 }
 POLL_MS = 200
+GLOBALS_PER_ROW = 5  # global parameters per row in the config editor
 STOPPING_NOTE = "Stopping: waiting for running simulations..."
 
 
@@ -98,7 +99,7 @@ class SimGUI:
         self.create_run_section()
         self.create_plot_tab()
 
-        default_cfg = W.CONFIG_DIR / "base_config_4dev.json"
+        default_cfg = W.default_config_path(self.sim_path_var.get())
         if default_cfg.exists():
             self._apply_config(W.load_base_config(default_cfg), default_cfg.name)
         self.scan_nodes()
@@ -118,7 +119,12 @@ class SimGUI:
                                           filetypes=[("LTspice schematic", "*.asc"), ("All files", "*.*")])
         if path:
             self.sim_path_var.set(path)
-            self.scan_nodes()
+            self.n_devices_box.configure(to=W.max_devices(path))
+            if W.matches_schematic(self.base_config, path):
+                self.scan_nodes()
+            else:  # V4 <-> V5: the loaded config has other parameters, so load the one of this schematic
+                cfg_path = W.default_config_path(path)
+                self._apply_config(W.load_base_config(cfg_path), cfg_path.name)
 
     def open_schematic(self):
         try:
@@ -136,8 +142,9 @@ class SimGUI:
         ttk.Button(bar, text="Load JSON...", command=self.load_config).pack(side=tk.LEFT)
         ttk.Button(bar, text="Save JSON as...", command=self.save_config).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Label(bar, text="  or defaults for N devices:").pack(side=tk.LEFT)
-        ttk.Spinbox(bar, from_=1, to=W.TOTAL_DRAWN_DEVICES, width=4,
-                    textvariable=self.n_devices_var).pack(side=tk.LEFT, padx=(4, 4))
+        self.n_devices_box = ttk.Spinbox(bar, from_=1, to=W.max_devices(self.sim_path_var.get()), width=4,
+                                         textvariable=self.n_devices_var)
+        self.n_devices_box.pack(side=tk.LEFT, padx=(4, 4))
         ttk.Button(bar, text="Generate", command=self.generate_default_config).pack(side=tk.LEFT)
         ttk.Label(bar, textvariable=self.config_file_var, foreground="gray35").pack(side=tk.RIGHT)
 
@@ -169,7 +176,7 @@ class SimGUI:
 
     def generate_default_config(self):
         try:
-            cfg = W.build_default_base_config(int(self.n_devices_var.get()))
+            cfg = W.build_default_base_config(int(self.n_devices_var.get()), self.sim_path_var.get())
         except Exception as exc:
             messagebox.showerror("Generate failed", str(exc))
             return
@@ -178,6 +185,9 @@ class SimGUI:
     def _apply_config(self, cfg, source_name):
         self.base_config = cfg
         self.config_file_var.set(source_name)
+        if not W.matches_schematic(cfg, self.sim_path_var.get()):  # config of the other schematic (V4 <-> V5)
+            self.sim_path_var.set(str(W.default_sim_path(cfg)))
+            self.n_devices_box.configure(to=W.max_devices(self.sim_path_var.get()))
         self._populate_config_fields()
         self._reset_study_rows()
         self.scan_nodes()
@@ -188,22 +198,25 @@ class SimGUI:
             child.destroy()
         self.config_vars = {}
         global_keys, per_device, n_devices = W.split_config_keys(self.base_config)
+        columns = {i: col for col, i in enumerate(W.device_indices(self.base_config), start=1)}
 
-        # Global parameters on the first row, in their own frame so they don't stretch the table columns
+        # Global parameters on top, GLOBALS_PER_ROW in each row, in their own frame so they don't stretch the table columns
         globals_frame = ttk.Frame(inner)
         globals_frame.grid(row=0, column=0, columnspan=n_devices + 1, sticky=tk.W)
-        for col, key in enumerate(global_keys):
-            ttk.Label(globals_frame, text=self._with_unit(key, key)).grid(row=0, column=2 * col, sticky=tk.E, padx=(6, 2), pady=2)
+        for n, key in enumerate(global_keys):
+            row, col = divmod(n, GLOBALS_PER_ROW)
+            ttk.Label(globals_frame, text=self._with_unit(key, key)).grid(row=row, column=2 * col, sticky=tk.E,
+                                                                          padx=(6, 2), pady=2)
             self.config_vars[key] = tk.StringVar(value=str(self.base_config[key]))
-            ttk.Entry(globals_frame, textvariable=self.config_vars[key], width=12).grid(row=0, column=2 * col + 1,
+            ttk.Entry(globals_frame, textvariable=self.config_vars[key], width=12).grid(row=row, column=2 * col + 1,
                                                                                        sticky=tk.W)
 
         # Per-device parameters as a table: one row per parameter, one column per device
         ttk.Label(inner, text="Parameter", font=("TkDefaultFont", 9, "bold")).grid(row=1, column=0, sticky=tk.W,
                                                                                   padx=6, pady=(8, 2))
-        for i in range(1, n_devices + 1):
-            ttk.Label(inner, text=f"Device {i}", font=("TkDefaultFont", 9, "bold")).grid(row=1, column=i,
-                                                                                         pady=(8, 2))
+        for i, col in columns.items():
+            ttk.Label(inner, text=W.device_label(self.base_config, i),
+                      font=("TkDefaultFont", 9, "bold")).grid(row=1, column=col, pady=(8, 2))
         for row, (base, keys) in enumerate(per_device.items(), start=2):
             label = W.display_name(base)
             if label != base:  # HEMT model param: show the SPICE name too
@@ -211,7 +224,8 @@ class SimGUI:
             ttk.Label(inner, text=self._with_unit(label, base)).grid(row=row, column=0, sticky=tk.W, padx=6)
             for i, key in keys.items():
                 self.config_vars[key] = tk.StringVar(value=str(self.base_config[key]))
-                ttk.Entry(inner, textvariable=self.config_vars[key], width=12).grid(row=row, column=i, padx=1, pady=1)
+                ttk.Entry(inner, textvariable=self.config_vars[key], width=12).grid(row=row, column=columns[i],
+                                                                                   padx=1, pady=1)
             if n_devices > 1:
                 ttk.Button(inner, text="= Dev 1", width=8,
                            command=lambda k=keys: self._sync_to_first_device(k)).grid(row=row, column=n_devices + 1,
@@ -269,8 +283,7 @@ class SimGUI:
         self.select_default_nodes()
 
     def select_default_nodes(self):
-        n_devices = int(self.base_config.get('N_devices', self.n_devices_var.get()))
-        defaults = set(W.default_saved_traces(n_devices))
+        defaults = set(W.default_saved_traces(self.base_config))
         self.nodes_listbox.select_clear(0, tk.END)
         for idx, name in enumerate(self.node_names):
             if name in defaults:

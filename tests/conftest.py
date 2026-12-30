@@ -15,7 +15,7 @@ for folder in ('01 Code', '03 PC GUI'):
 
 import SimWorkflow as W  # noqa: E402
 from PyLTSpice import AscEditor  # noqa: E402
-from SimConfiguration import LtSimConfiguration  # noqa: E402
+from SimConfiguration import configuration_for  # noqa: E402
 
 
 def pytest_addoption(parser):
@@ -48,9 +48,17 @@ def isolated_outputs(tmp_path, monkeypatch):
 
 @pytest.fixture
 def make_config():
-    """make_config(n_devices=4, **overrides) -> fresh base config dict."""
+    """make_config(n_devices=4, **overrides) -> fresh V4 base config dict."""
     def _make(n_devices=4, **overrides):
-        return {**W.build_default_base_config(n_devices), **overrides}
+        return {**W.build_default_base_config(n_devices, W.V4_SIM_PATH), **overrides}
+    return _make
+
+
+@pytest.fixture
+def make_v5_config():
+    """make_v5_config(n_devices=4, **overrides) -> fresh V5 base config dict."""
+    def _make(n_devices=4, **overrides):
+        return {**W.build_default_base_config(n_devices, W.V5_SIM_PATH), **overrides}
     return _make
 
 
@@ -64,12 +72,12 @@ def prepare(tmp_path):
     def _prepare(base_config, changes=None, traces=None, sim_index=1):
         n = int(base_config['N_devices'])
         out_dir = tmp_path / 'temp'
-        sim_config = LtSimConfiguration(copy.deepcopy(base_config), str(out_dir))
+        sim_config = configuration_for(base_config)(copy.deepcopy(base_config), str(out_dir))
         sim_config.N_devices = n
         cfg = sim_config._config_with(changes or {})
-        netlist = AscEditor(str(W.DEFAULT_SIM_PATH))
+        netlist = AscEditor(str(W.default_sim_path(base_config)))
         sim_config.prepare_netlist_for_sim(new_cnfg=cfg, netlist=netlist, sim_index=sim_index)
-        traces = W.default_saved_traces(n) if traces is None else traces
+        traces = W.default_saved_traces(base_config) if traces is None else traces
         sim_config.define_selective_saving({t: t for t in traces}, netlist)
         asc = out_dir / f'prepared_{sim_index}.asc'
         netlist.save_netlist(str(asc))

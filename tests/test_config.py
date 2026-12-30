@@ -35,14 +35,14 @@ def base_name(key):
 # ==================== Config files ====================
 @pytest.mark.parametrize('n', [4, 8])
 def test_default_config_values(n):
-    assert W.build_default_base_config(n) == expected_config(n)
+    assert W.build_default_base_config(n, W.V4_SIM_PATH) == expected_config(n)
 
 
 @pytest.mark.parametrize('n', [4, 8])
 def test_json_config_equals_default(repo_root, n):
     path = repo_root / '01 Code' / 'configs' / f'base_config_{n}dev.json'
     cfg = W.load_base_config(path)
-    assert cfg == W.build_default_base_config(n)
+    assert cfg == W.build_default_base_config(n, W.V4_SIM_PATH)
     assert cfg == expected_config(n)
 
 

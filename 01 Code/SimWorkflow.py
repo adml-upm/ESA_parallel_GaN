@@ -25,25 +25,33 @@ from PyLTSpice import SimRunner, AscEditor, RawRead, LTspice
 from PyLTSpice.log.ltsteps import LTSpiceLogReader
 from spicelib.editor.base_editor import scan_eng
 
-from SimConfiguration import LtSimConfiguration
+from SimConfiguration import (HalfBridgeConfiguration, LtSimConfiguration, configuration_for,
+                              configuration_for_schematic)
 from ResultPlotting import (generate_sweep_plots, generate_perturbation_barplots,
                             generate_sensitivity_heat_map, generate_multiparam_heat_maps,
                             plot_wfm_from_all_runs, plot_wfm_2param, plot_wfm_2param_3d, friendly_name)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_SIM_PATH = REPO_ROOT / "02 Simulations" / "02 ParallelGaN" / "ParGan_V4.asc"
+V4_SIM_PATH = REPO_ROOT / "02 Simulations" / "02 ParallelGaN" / "ParGan_V4.asc"  # EPC, clamped inductive cell
+V5_SIM_PATH = REPO_ROOT / "02 Simulations" / "02 ParallelGaN" / "ParGan_V5.asc"  # Infineon, half-bridge buck
+DEFAULT_SIM_PATH = V5_SIM_PATH
 CONFIG_DIR = Path(__file__).resolve().parent / "configs"
 OUTPUT_DIR = REPO_ROOT / "temp"
 RESULTS_DIR = REPO_ROOT / "results"
 LIB_DIR = REPO_ROOT / "02 Simulations" / "00 ComonLibs"
 
+# Config loaded together with each schematic, by the class that handles it
+DEFAULT_CONFIGS = {HalfBridgeConfiguration: (V5_SIM_PATH, CONFIG_DIR / "ParGan_V5_4dev.json"),
+                   LtSimConfiguration: (V4_SIM_PATH, CONFIG_DIR / "base_config_4dev.json")}
+
 SIM_TYPES = ('sweep', 'perturbation', 'multiparam')
 PERTURB_MODES = ('rel', 'abs')  # how a tolerance is given: p.u. of the base value, or in the parameter's unit
-TOTAL_DRAWN_DEVICES = 10  # HEMT branches drawn in ParGan_V4.asc
 # Each LTspice run uses every CPU thread, so too many parallel runs thrash and hit SIM_TIMEOUT_S.
 # Measured on 32 threads (10x10 grid): 16 parallel 67 s (longest run 20-39 s), 8 parallel 75 s (longest 5.5 s).
 PARALLEL_SIMS = max(1, (os.cpu_count() or 4) // 4)
-SIM_TIMEOUT_S = 30  # default per-run timeout; the GUI can override it per study
+# Default per-run timeout; the GUI can override it per study. V5 runs take 5-25 s, and up to a few times that when
+# they are repeated with the alternate solver.
+SIM_TIMEOUT_S = 300
 # clean_old_temp_files: LTspice waveforms (.raw), stored run traces (.npy) and per-run model copies (.lib) in temp/
 # older than this are deleted
 TEMP_MAX_AGE_DAYS = 14
@@ -51,12 +59,17 @@ TEMP_CLEAN_SUFFIXES = ('.raw', '.npy', '.lib')
 
 # Traces inside each hemt_cell instance X{i}; not visible as FLAGs in the top-level .asc
 HEMT_CELL_TRACES = ('I(X{i}:L_drain)', 'V(X{i}:hemt_s_nols)')
+# Also offered for V5, where they give the loss waveform (gate_cell current included)
+LOSS_TRACES = ('I(X{i}:R_drain)', 'I(X{i}:L_common_source)', 'I(XG{i}:Lg_minusLcommonsrc)')
 # Per-device waveforms derived after the run (used by plot_wfm_from_all_runs)
-DERIVED_WAVEFORMS = ('i_drain', 'v_gs', 'v_ds', 'Tj')
+DERIVED_WAVEFORMS = ('i_drain', 'v_gs', 'v_ds', 'Tj', 'p_loss')
 _DERIVED_SOURCES = {'i_drain': ('I(X{i}:L_drain)',),
                     'v_gs': ('V(G{i})', 'V(S{i})'),
                     'v_ds': ('V(D{i})', 'V(S{i})'),
-                    'Tj': ('V(Tj{i})',)}
+                    'Tj': ('V(Tj{i})',),
+                    # Power into the device: same expression as the E_on / E_off measurements
+                    'p_loss': ('V(X{i}:hemt_s_nols)', 'I(X{i}:L_common_source)', 'V(G{i})',
+                               'I(XG{i}:Lg_minusLcommonsrc)', 'V(D{i})', 'I(X{i}:R_drain)')}
 
 
 # ==================== Startup cleanup ====================
@@ -81,8 +94,41 @@ def clean_old_temp_files() -> int:
 
 
 # ==================== Base configuration ====================
-def build_default_base_config(n_devices: int = 4) -> dict:
-    """Base config with the same defaults as ParallelGaN_script.py."""
+def device_indices(cfg: dict) -> list[int]:
+    """Schematic indices of the devices of a config: 1..N in V4, 1.. (HS) and 9.. (LS) in V5."""
+    return configuration_for(cfg).device_indices(int(cfg.get('N_devices', 0)))
+
+
+def device_label(cfg: dict, i: int) -> str:
+    return configuration_for(cfg).device_label(i)
+
+
+def max_devices(sim_path) -> int:
+    return configuration_for_schematic(sim_path).MAX_DEVICES
+
+
+def matches_schematic(cfg: dict, sim_path) -> bool:
+    return configuration_for(cfg) is configuration_for_schematic(sim_path)
+
+
+def default_sim_path(cfg: dict) -> Path:
+    """Schematic that a config belongs to."""
+    return DEFAULT_CONFIGS[configuration_for(cfg)][0]
+
+
+def default_config_path(sim_path) -> Path:
+    """Config file to start from with a schematic."""
+    return DEFAULT_CONFIGS[configuration_for_schematic(sim_path)][1]
+
+
+def build_default_base_config(n_devices: int = 4, sim_path=None) -> dict:
+    """Default base config for a schematic (DEFAULT_SIM_PATH if not given). V5: the values drawn in it."""
+    sim_path = sim_path or DEFAULT_SIM_PATH
+    if configuration_for_schematic(sim_path) is HalfBridgeConfiguration:
+        if n_devices % 2 or not 2 <= n_devices <= HalfBridgeConfiguration.MAX_DEVICES:
+            raise ValueError(f"N_devices must be an even number from 2 to {HalfBridgeConfiguration.MAX_DEVICES} "
+                             f"(half high side, half low side)")
+        return HalfBridgeConfiguration.defaults_from_schematic(sim_path, n_devices)
     sim_config = LtSimConfiguration()
     cfg = {'V_DC': 100, 'I_DC': 10, 'N_devices': n_devices}
     for i in range(1, n_devices + 1):
@@ -101,7 +147,9 @@ def build_default_base_config(n_devices: int = 4) -> dict:
 
 def load_base_config(path) -> dict:
     with open(path, 'r', encoding='utf-8') as f:
-        return json.load(f)
+        cfg = json.load(f)
+    # V5 configs written before the schematic parameter was renamed say 'Tcase1' instead of 'Tcase_1'
+    return {re.sub(r'^Tcase(\d+)$', r'Tcase_\1', key): value for key, value in cfg.items()}
 
 
 def save_base_config(cfg: dict, path):
@@ -113,10 +161,11 @@ def split_config_keys(cfg: dict):
     """Group keys for display.
     returns: (global_keys, per_device, n_devices) with per_device = {base_name: {i: key}}"""
     n_devices = int(cfg.get('N_devices', 0))
+    devices = device_indices(cfg)
     global_keys, per_device = [], {}
     for key in cfg:
         base, _, idx = key.rpartition('_')
-        if base and idx.isdigit() and 1 <= int(idx) <= n_devices:
+        if base and idx.isdigit() and int(idx) in devices:
             per_device.setdefault(base, {})[int(idx)] = key
         else:
             global_keys.append(key)
@@ -148,6 +197,10 @@ PARAM_UNITS = {
     'T_sw': 's', 'D_on': 'p.u.',
     'A1': 'A/V', 'k2': 'V', 'k3': 'V', 'rpara': 'Ω', 'rg_value': 'Ω',
     'aITc': '1/°C', 'arTc': '1/°C', 'k2Tc': '1/°C',
+    # V5 only
+    'Iout': 'A', 'freq': 'Hz', 'dutyCycle': 'p.u.', 'tdead': 's', 'propDelay': 's', 'V_IN_Driver': 'V',
+    'R_Driver_PD': 'Ω', 'Tamb': '°C', 'Tcase': '°C',
+    'dVth': 'p.u.',  # position in the threshold spread of the Infineon model: -1 min, 0 typ, +1 max
 }
 
 
@@ -188,6 +241,17 @@ DEFAULT_TOLERANCES = {
     'D_on': (0.01, 'rel'),               # guess
     'V_DC': (0.05, 'rel'),               # guess: operating point, not a mismatch
     'I_DC': (0.05, 'rel'),               # guess: operating point, not a mismatch
+    # V5 only
+    'dVth': (0.25, 'abs'),               # guess: a quarter of the way from typ to min/max
+    'Tcase': (10, 'abs'),                # guess: 10 °C between devices
+    'Tamb': (10, 'abs'),                 # guess: operating point, not a mismatch
+    'Iout': (0.05, 'rel'),               # guess: operating point, not a mismatch
+    'freq': (1e-4, 'rel'),               # guess: crystal, 100 ppm
+    'dutyCycle': (0.01, 'rel'),          # guess
+    'tdead': (0.10, 'rel'),              # guess
+    'propDelay': (0.20, 'rel'),          # guess
+    'V_IN_Driver': (0.02, 'rel'),        # guess: regulated gate supply
+    'R_Driver_PD': (0.20, 'rel'),        # guess
 }
 
 
@@ -230,14 +294,15 @@ def parse_config_values(raw_values: dict, template: dict) -> dict:
 
 def validate_base_config(cfg: dict):
     n = int(cfg.get('N_devices', 0))
-    if not 1 <= n <= TOTAL_DRAWN_DEVICES:
-        raise ValueError(f"N_devices must be between 1 and {TOTAL_DRAWN_DEVICES}")
-    missing = [f'{base}_{i}' for base in split_config_keys(cfg)[1] for i in range(1, n + 1)
+    config_class = configuration_for(cfg)
+    if not 1 <= n <= config_class.MAX_DEVICES:
+        raise ValueError(f"N_devices must be between 1 and {config_class.MAX_DEVICES}")
+    missing = [f'{base}_{i}' for base in split_config_keys(cfg)[1] for i in device_indices(cfg)
                if f'{base}_{i}' not in cfg]
     if missing:
         raise ValueError(f"Config has no entries for: {', '.join(missing[:5])}"
                          f"{'...' if len(missing) > 5 else ''}. Load a config made for {n} devices.")
-    LtSimConfiguration().check_hemt_models([cfg[f'dev_{i}'] for i in range(1, n + 1) if f'dev_{i}' in cfg])
+    config_class.check_values(cfg)
     zero_r = [k for k, v in cfg.items() if param_unit(k) == 'Ω' and v == 0]
     if zero_r:
         raise ValueError(f"LTspice rejects 0 Ω resistors: {', '.join(zero_r)}. Use a small value such as 1m.")
@@ -259,8 +324,11 @@ def open_in_ltspice(asc_path):
 # ==================== .asc node scan ====================
 def scan_asc_nodes(asc_path, n_devices: int) -> list[str]:
     """List traces that can be saved: V() of every net label (FLAG) and the known
-    hemt_cell internal traces of every X{i} instance. Nets/instances whose trailing
-    index exceeds n_devices are dropped, since those branches get trimmed."""
+    hemt_cell internal traces of every X{i} instance. Nets/instances of devices that
+    are not simulated with n_devices are dropped, since those branches get trimmed."""
+    config_class = configuration_for_schematic(asc_path)
+    devices = config_class.device_indices(n_devices)
+    cell_traces = HEMT_CELL_TRACES + (LOSS_TRACES if config_class is HalfBridgeConfiguration else ())
     text = Path(asc_path).read_text(encoding='utf-8', errors='ignore')
     nets = {m.group(1) for m in re.finditer(r'^FLAG\s+\S+\s+\S+\s+(\S+)', text, re.MULTILINE)}
     instances = {int(m.group(1)) for m in re.finditer(r'^SYMATTR\s+InstName\s+X(\d+)\s*$', text,
@@ -268,22 +336,23 @@ def scan_asc_nodes(asc_path, n_devices: int) -> list[str]:
 
     def _in_range(name):
         m = re.search(r'(\d+)$', name)
-        return m is None or int(m.group(1)) <= n_devices
+        return m is None or int(m.group(1)) in devices
 
     def _sort_key(name):
         m = re.search(r'(\d+)', name)
         return (int(m.group(1)) if m else 0, name)
 
     traces = [f'V({net})' for net in nets if net != '0' and _in_range(net)]
-    traces += [t.format(i=i) for i in sorted(instances) if i <= n_devices for t in HEMT_CELL_TRACES]
+    traces += [t.format(i=i) for i in sorted(instances) if i in devices for t in cell_traces]
     return sorted(traces, key=_sort_key)
 
 
-def default_saved_traces(n_devices: int) -> list[str]:
-    """Traces needed to build DERIVED_WAVEFORMS (same set the script saves)."""
-    return [src.format(i=i) for i in range(1, n_devices + 1)
-            for srcs in _DERIVED_SOURCES.values() for src in srcs] + \
-           [f'V(X{i}:hemt_s_nols)' for i in range(1, n_devices + 1)]
+def default_saved_traces(cfg: dict) -> list[str]:
+    """Traces needed to build DERIVED_WAVEFORMS (same set the script saves). V4 leaves out the loss waveform."""
+    names = [n for n in DERIVED_WAVEFORMS if n != 'p_loss' or configuration_for(cfg) is HalfBridgeConfiguration]
+    traces = [src.format(i=i) for i in device_indices(cfg) for name in names for src in _DERIVED_SOURCES[name]]
+    traces += [f'V(X{i}:hemt_s_nols)' for i in device_indices(cfg)]
+    return list(dict.fromkeys(traces))
 
 
 # ==================== Study definition ====================
@@ -436,22 +505,44 @@ def run_study(sim_path, base_config: dict, traces: list[str], study: Study,
 
 def _run_study(sim_path, base_config, traces, study, on_progress, stop_event, timeout_s) -> StudyResult:
     validate_base_config(base_config)
+    if not matches_schematic(base_config, sim_path):
+        raise ValueError(f"This base config does not belong to {Path(sim_path).name}. Load a config made for it, "
+                         f"e.g. {default_config_path(sim_path).name}")
     if not traces:
         raise ValueError("Select at least one node to save")
     start = time.time()
     OUTPUT_DIR.mkdir(exist_ok=True)
 
-    sim_config = LtSimConfiguration(sim_output_folder=str(OUTPUT_DIR))
+    sim_config = configuration_for(base_config)(sim_output_folder=str(OUTPUT_DIR))
     sim_config.N_devices = int(base_config['N_devices'])
-    sim_config.TOTAL_DRAWN_DEVICES = TOTAL_DRAWN_DEVICES
     sim_config.base_cnfg_dict = copy.deepcopy(base_config)
     _configure(sim_config, study)
     configs = list(sim_config.yield_cnfgs_sequentially(iter_type=study.sim_type))
     total = len(configs)
 
+    retried = []  # tasks of the second attempts
+    stopped = False
+
+    def _to_retry():
+        """Finished first attempts that LTspice gave up on (not timeouts), to be repeated with RETRY_SOLVER."""
+        if sim_config.RETRY_SOLVER is None or stopped:
+            return []
+        return [t for t in runner.completed_tasks if t not in retried and t.retcode not in (0, -2)]
+
+    def _failed():
+        return runner.failSim - len(_to_retry())
+
     def _report():
         if on_progress:
-            on_progress(runner.okSim + runner.failSim, runner.failSim, total)
+            on_progress(runner.okSim + _failed(), _failed(), total)
+
+    def _wait_for_runs():
+        while runner.active_threads() > 0:
+            time.sleep(0.25)
+            runner.update_completed()
+            _report()
+        runner.wait_completion()
+        _report()
 
     netlist = AscEditor(str(sim_path))
     runner = SimRunner(output_folder=str(OUTPUT_DIR), simulator=None,
@@ -459,32 +550,41 @@ def _run_study(sim_path, base_config, traces, study, on_progress, stop_event, ti
     wfms_to_save = {t: t for t in traces}
     meas_res = {}
     _report()
-    stopped = False
+
+    def _launch(sim_index, cfg, solver=None):
+        sim_config.prepare_netlist_for_sim(new_cnfg=cfg, netlist=netlist, sim_index=sim_index)
+        sim_config.define_selective_saving(wfms_to_save=wfms_to_save, netlist=netlist)
+        if solver:
+            netlist.add_instruction(f".options solver={solver}")
+        run_name = f"{netlist.asc_file_path.stem}_sim_{sim_index}"
+        return run_name, runner.run(netlist, run_filename=run_name + ".asc")
+
     for sim_index, (cfg, changed_params) in enumerate(configs, start=1):
         if stop_event is not None and stop_event.is_set():
             stopped = True
             total = len(meas_res)  # only the launched runs count from here on
             break
-        sim_config.prepare_netlist_for_sim(new_cnfg=cfg, netlist=netlist, sim_index=sim_index)
-        sim_config.define_selective_saving(wfms_to_save=wfms_to_save, netlist=netlist)
-        run_name = f"{netlist.asc_file_path.stem}_sim_{sim_index}"
-        runner.run(netlist, run_filename=run_name + ".asc")
+        run_name, _ = _launch(sim_index, cfg)
         meas_res[run_name] = {'config_changes': changed_params}
         _report()
+    _wait_for_runs()
 
-    while runner.active_threads() > 0:
-        time.sleep(0.25)
-        runner.update_completed()
+    failed_first = sorted(int(Path(t.netlist_file).stem.rsplit('_', 1)[-1]) for t in _to_retry())
+    for sim_index in failed_first:
+        if stop_event is not None and stop_event.is_set():
+            stopped = True  # the runs not repeated count as failed
+            break
+        # The first attempt stays counted in failSim, so it is subtracted below
+        retried.append(_launch(sim_index, configs[sim_index - 1][0], sim_config.RETRY_SOLVER)[1])
         _report()
-    runner.wait_completion()
-    _report()
+    _wait_for_runs()
     sims_done = time.time()
 
     study_stamp = time.strftime('%Y%m%d_%H%M%S')  # own file names: an earlier result may still have its files open
     for raw, log in runner:
         if raw is None or log is None or log.stem not in meas_res:
             continue
-        _collect_results(meas_res[log.stem], raw, log, traces, sim_config.N_devices,
+        _collect_results(meas_res[log.stem], raw, log, traces, device_indices(base_config),
                          npy_path=OUTPUT_DIR / f'{log.stem}_{study_stamp}.npy')
     meas_res = {k: v for k, v in meas_res.items() if 'meas results' in v}  # drop failed sims
 
@@ -493,7 +593,7 @@ def _run_study(sim_path, base_config, traces, study, on_progress, stop_event, ti
     end = time.time()
     result = StudyResult(sim_type=study.sim_type, meas_res=meas_res, base_config=copy.deepcopy(base_config),
                          params_to_plot=list(sim_config.params_to_plot), k_perturb=study.k_perturb,
-                         ok=runner.okSim, failed=runner.failSim, total=total, elapsed_s=end - start,
+                         ok=runner.okSim, failed=_failed(), total=total, elapsed_s=end - start,
                          sim_s=sims_done - start, longest_sim_s=max(run_times, default=0.0),
                          read_s=end - sims_done, stopped=stopped, sim_path=str(sim_path),
                          tolerances=_relative_tolerances(study, base_config))
@@ -512,11 +612,11 @@ def _store_traces(arrays: dict, npy_path) -> dict:
     return dict(zip(arrays, np.load(npy_path, mmap_mode='r')))
 
 
-def _collect_results(entry: dict, raw, log, traces: list[str], n_devices: int, npy_path):
+def _collect_results(entry: dict, raw, log, traces: list[str], devices: list[int], npy_path):
     raw_data = RawRead(raw)
     saved = {t: np.asarray(raw_data.get_trace(t)) for t in traces}
     waveforms = {'time': np.asarray(raw_data.get_axis())}
-    for i in range(1, n_devices + 1):
+    for i in devices:
         src = {name: [s.format(i=i) for s in srcs] for name, srcs in _DERIVED_SOURCES.items()}
         if all(s in saved for s in src['i_drain']):
             waveforms[f'i_drain_{i}'] = saved[src['i_drain'][0]]
@@ -526,13 +626,18 @@ def _collect_results(entry: dict, raw, log, traces: list[str], n_devices: int, n
                 waveforms[f'{name}_{i}'] = pos - neg
         if all(s in saved for s in src['Tj']):
             waveforms[f'Tj_{i}'] = saved[src['Tj'][0]]
+        if all(s in saved for s in src['p_loss']):
+            v_s, i_s, v_g, i_g, v_d, i_d = (saved[s] for s in src['p_loss'])
+            waveforms[f'p_loss_{i}'] = v_d * i_d + v_g * i_g - v_s * i_s
     stored = _store_traces({**{('traces', k): v for k, v in saved.items()},
                             **{('waveforms', k): v for k, v in waveforms.items()}}, npy_path)
     for group in ('traces', 'waveforms'):
         entry[group] = {name: arr for (g, name), arr in stored.items() if g == group}
 
     log_data = LTSpiceLogReader(log)
-    meas = {k: v for k, v in log_data.dataset.items() if not k.endswith(('_to', '_from', '_at'))}
+    # The reader also takes the 'Options: ...' line of the log for a measurement
+    meas = {k: v for k, v in log_data.dataset.items()
+            if not k.endswith(('_to', '_from', '_at')) and k.lower() != 'options'}
     entry['meas results'] = {k: v[0] if isinstance(v, list) and len(v) == 1 else v for k, v in meas.items()}
 
 
@@ -605,7 +710,6 @@ def _waveform_names(result: StudyResult) -> list[str]:
 def plot_args(result: StudyResult, plot_name: str) -> list[PlotArg]:
     """Editable arguments of a plot function, with defaults taken from the result."""
     spec = _get_plot(plot_name)
-    n_devices = int(result.base_config['N_devices'])
     args = []
     for name, param in inspect.signature(spec.func).parameters.items():
         if name in AUTO_ARGS:
@@ -624,10 +728,11 @@ def plot_args(result: StudyResult, plot_name: str) -> list[PlotArg]:
                        if spec.name in ('generate_multiparam_heat_maps', 'generate_sensitivity_heat_map') else [])
             args.append(PlotArg(name, 'multi', default, choices, "Measurements to plot (none = all)"))
         elif name == 'skip_branches':
-            args.append(PlotArg(name, 'multi', [], [str(i) for i in range(1, n_devices + 1)],
+            args.append(PlotArg(name, 'multi', [], [str(i) for i in device_indices(result.base_config)],
                                 "Devices to leave out"))
         elif name == 'edge':
-            args.append(PlotArg(name, 'choice', 'rise', ['rise', 'fall'], "Zoom on the turn-on or turn-off edge"))
+            args.append(PlotArg(name, 'choice', 'rise', ['rise', 'fall', 'full'],
+                                "Zoom on the turn-on or turn-off edge, or the full recording"))
         elif name == 'swap_axes':
             args.append(PlotArg(name, 'bool', False, help="Exchange the roles of the two swept parameters"))
         elif name == 'save_figs':
@@ -669,6 +774,8 @@ def launch_plot(result: StudyResult, plot_name: str, values: dict):
             value = _convert_skip_branches(spec, value, result)
         elif arg.name == 'params_to_plot':
             value = [config_key(p) for p in value]
+        elif arg.name == 'edge':
+            value = None if value == 'full' else value
         elif arg.kind == 'text':
             try:
                 value = _parse_number(value)
@@ -686,7 +793,7 @@ def launch_plot(result: StudyResult, plot_name: str, values: dict):
     if spec.name in WAVEFORM_PLOTS:
         if not _waveform_names(result):
             raise ValueError(f"No waveforms were derived. Save the nodes they need, e.g. "
-                             f"{', '.join(default_saved_traces(1))} for device 1")
+                             f"{', '.join(s.format(i=1) for s in ('V(G{i})', 'V(S{i})', 'V(D{i})') + HEMT_CELL_TRACES)} for device 1")
     for name in ('base_config', 'tolerances'):
         if name in inspect.signature(spec.func).parameters:
             kwargs[name] = getattr(result, name)

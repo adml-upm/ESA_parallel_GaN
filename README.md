@@ -1,6 +1,6 @@
 # ESA_parallel_GaN
 
-Code for an ESA study of **paralleled GaN HEMTs** (EPC2305, 150 V). The study asks how evenly
+Code for an ESA study of **paralleled GaN HEMTs** (Infineon IGC033S10S1, 100 V, and EPC2305, 150 V). The study asks how evenly
 N devices placed in parallel share current, switching losses and junction temperature, and which
 device and layout parameters (threshold voltage, transconductance, gate loop, common-source
 inductance, …) make the sharing worse.
@@ -22,8 +22,8 @@ The folders are numbered and contain spaces, so quote paths in the shell.
 |---|---|
 | `01 Code/` | Python simulation automation, plotting and analytical models |
 | `01 Code/configs/` | Saved base configurations (operating point + per-device parameters) as JSON |
-| `02 Simulations/00 ComonLibs/` | Shared LTspice parts: the EPC GaN model library, the HEMT cell, gate-loop cell and thermal network subcircuits |
-| `02 Simulations/02 ParallelGaN/` | Top-level schematics. `ParGan_V4.asc` is the current one; V2/V3 are older versions |
+| `02 Simulations/00 ComonLibs/` | Shared LTspice parts: the Infineon CoolGaN and EPC model libraries, the HEMT cell, gate-loop cell and thermal network subcircuits |
+| `02 Simulations/02 ParallelGaN/` | Top-level schematics. `ParGan_V5.asc` (Infineon) is the current one and `ParGan_V4.asc` (EPC) still works; V2/V3 are older versions |
 | `02 Simulations/01 Examples/` | `Batch_Test.asc`, used by the PyLTSpice example script |
 | `03 PC GUI/` | Tkinter GUI that talks to the STM32 board |
 | `04 STM32 Code/` | STM32CubeIDE projects. `02 PWM and ADC/Micro_buck` is the current firmware; `01 Debug Tries` is an early test project |
@@ -42,7 +42,47 @@ The folders are numbered and contain spaces, so quote paths in the shell.
 
 3. For the firmware, install STM32CubeIDE.
 
-## The simulated circuit
+## The simulated circuits
+
+The tool simulates two schematics. V5 is the default. The base configuration has to belong to the
+schematic: picking a schematic in the GUI loads its configuration, and the other way round.
+
+### V5: half-bridge buck with Infineon devices (default)
+
+`02 Simulations/02 ParallelGaN/ParGan_V5.asc` is a synchronous buck converter:
+
+- Devices 1 to 8 are the **high side (HS)** and 9 to 16 the **low side (LS)**. `N_devices` counts both
+  sides and must be even. With 4 devices, 1 and 2 are the high side and 9 and 10 the low side.
+- All devices of one side share one gate driver. Each has its own gate resistor and parasitics.
+- The device model (IGC033S10S1) takes its settings from the schematic, so nothing is changed in the
+  `.lib` file. The threshold voltage is set with `dVth_<i>`: -1 is the minimum of the model's
+  spread, 0 typical and +1 the maximum.
+- Junction temperature is part of the device model and starts at the case temperature `Tcase_<i>`. Within one
+  simulation (about 100 µs) it hardly rises, so `MaxTj` stays close to `Tcase`.
+- Each run simulates 80 µs first (at least 4 periods, always whole periods) and then records 1.1 periods.
+  Time 0 in the plots is the start of that recorded period.
+
+Measured per device: the same as V4 (below), plus the energy lost in one whole period (`E_loss`) and the
+average power (`P_loss`). `cond_ratio` compares the device's RMS current with the mean of its own side.
+`E_on` and `E_off` cover the 250 ns or so after that device's own gate edges.
+
+| Parameter | Meaning |
+|---|---|
+| `V_DC`, `Iout`, `N_devices` | Input voltage, output current (sets the load resistance), number of devices on both sides together |
+| `freq`, `dutyCycle` | Switching frequency and duty cycle |
+| `tdead`, `propDelay` | Dead time, and driver delay. The schematic applies the delay **to the high side only**, so the real dead times are `tdead - propDelay` before the low side turns on and `tdead + propDelay` before the high side does |
+| `V_IN_Driver`, `R_Driver_PD` | Driver supply and pull-down resistance |
+| `Tamb`, `Tcase_i` | Ambient temperature, case temperature of each device |
+| `dVth_i` | Position in the threshold voltage spread, -1 to +1 |
+| `R_g_i`, `Lg_uncommon_i` | External gate resistor and gate-loop inductance |
+| `R_drain_i`, `L_drain_i`, `R_source_i`, `L_source_i`, `L_common_source_i`, `R_pcb_branch_i` | Parasitics, as in V4 |
+
+`dVth` is 0 in the provided configurations, so it can't be perturbed by a percentage. Use a sweep.
+
+Some V5 runs fail because LTspice's normal solver doesn't converge. The tool repeats those with the slower
+alternate solver by itself, once the rest of the batch is done.
+
+### V4: clamped inductive cell with EPC devices
 
 `02 Simulations/02 ParallelGaN/ParGan_V4.asc` is a clamped inductive switching cell:
 
@@ -69,7 +109,7 @@ gate–source voltage peaks (`vds_pk`, `vgs_pk`), RMS conduction current (`rms_i
 temperature at turn-on and turn-off (`MaxTj_on`, `MaxTj_off`) and the current-sharing ratio
 `cond_ratio` = `rms_i / (I_DC / N_devices)`. A ratio of 1 means the device carries exactly its share.
 
-### Parameters
+### V4 parameters
 
 Every run is described by a flat configuration. Per-device parameters carry the device number as a
 suffix (`R_drain_1`, `R_drain_2`, …). Values are plain SI numbers.
@@ -106,11 +146,11 @@ python "01 Code/SimGUI.py"
 
 Work through the five numbered sections from top to bottom:
 
-1. **Simulation file.** `ParGan_V4.asc` is selected by default. Use *Browse...* to pick another schematic.
-2. **Base configuration.** The operating point and the per-device parameters. `base_config_4dev.json` loads at startup.
+1. **Simulation file.** `ParGan_V5.asc` is selected by default. Use *Browse...* to pick `ParGan_V4.asc`; its configuration is then loaded too.
+2. **Base configuration.** The operating point and the per-device parameters. `ParGan_V5_4dev.json` loads at startup.
    - *Load JSON...* / *Save JSON as...* switch between saved operating points in `01 Code/configs/`
-     (`base_config_4dev.json` and `base_config_8dev.json` are provided).
-   - *Generate* builds the default values for the chosen number of devices.
+     (`ParGan_V5_<N>dev.json` for V5 and `base_config_<N>dev.json` for V4).
+   - *Generate* builds the default values for the chosen number of devices. For V5 they are the values drawn in the schematic.
    - Edit any value in the table. Engineering notation is accepted, e.g. `2.5n` or `200p`.
    - Resistances can't be 0: LTspice refuses them. Use a small value such as `1u`.
 3. **Nodes to save.** These waveforms are kept in the results. *Select defaults* picks the ones the waveform plots need. The traces the measurements need are always saved.
@@ -118,7 +158,7 @@ Work through the five numbered sections from top to bottom:
    - *Sweep*: each parameter goes from *Start* to *Stop* in *Points* steps (tick *Log* for log spacing), one parameter at a time.
    - *Perturbation*: each parameter is simulated a bit above and a bit below its base value, one at a time. All of them move by the same percentage (*Perturb all by ±*, 5% by default), so their effects can be compared. The *Tolerance* of each parameter (relative or absolute) doesn't change the runs: it only weights the results in the plots. The prefilled tolerances are mostly guesses, so replace them with real data before relying on the weighted ranking. Parameters with base value 0 can't be perturbed.
    - *2-param sweep*: every combination of the two parameters' sweep points.
-5. **Run.** Starts the batch and shows the progress. *Indiv. sim. Timeout [s]* caps the time of each LTspice run (30 s by default). *Stop* stops launching new simulations. Runs already started finish, and their results are kept.
+5. **Run.** Starts the batch and shows the progress. *Indiv. sim. Timeout [s]* caps the time of each LTspice run (300 s by default). *Stop* stops launching new simulations. Runs already started finish, and their results are kept.
 
 Every study also simulates the unchanged base configuration first, as the reference.
 When the run finishes, the GUI switches to the Plots tab.
@@ -130,7 +170,7 @@ When the run finishes, the GUI switches to the Plots tab.
 
   | Study | Plots |
   |---|---|
-  | Sweep | Measurements vs swept parameter; waveforms of all runs at the turn-on or turn-off edge |
+  | Sweep | Measurements vs swept parameter; waveforms of all runs at the turn-on or turn-off edge, or over the full recording |
   | Perturbation | Normalized sensitivity heat map (% change of the output per 1% change of the parameter; tick `weight_by_tolerance` for the expected change over each tolerance); % variation bar plots; waveforms of all runs |
   | 2-param sweep | One heat map per device over the parameter grid (optionally as the difference to the base run, absolute or in %); waveforms coloured by both parameters (click a curve to highlight that run); a 3D waterfall of the waveforms |
 
@@ -141,7 +181,7 @@ When the run finishes, the GUI switches to the Plots tab.
 ### Without the GUI
 
 `01 Code/ParallelGaN_script.py` runs the same flow from a script. Edit the settings at the top of
-the file (base config file, `SIM_TYPE`, `SWEEPS`, `PERTURBATIONS`), then run:
+the file (schematic, base config file, `SIM_TYPE`, `SWEEPS`, `PERTURBATIONS`), then run:
 
 ```powershell
 python "01 Code/ParallelGaN_script.py"
@@ -158,7 +198,7 @@ Studies saved in `results/` are never deleted.
 
 Each LTspice run uses all CPU threads, so the code runs only `cpu_count / 4` simulations at a time
 (8 on a 32-thread machine). With more, runs slow down sharply and hit the timeout. A 4-device run
-normally takes a few seconds.
+normally takes a few seconds. V5 runs take 5 to 15 s, and a batch takes longer when runs are repeated.
 
 ## Tests
 
@@ -166,7 +206,7 @@ normally takes a few seconds.
 python -m pytest tests
 ```
 
-The tests need neither the board nor LTspice. Add `--ltspice` to also run the one that starts LTspice.
+The tests need neither the board nor LTspice. Add `--ltspice` to also run the two that start LTspice.
 
 ## Analytical models (`01 Code`)
 

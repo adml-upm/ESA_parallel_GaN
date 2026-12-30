@@ -5,7 +5,36 @@ import re
 from pathlib import Path
 import shutil
 
+LOSS_EXPRESSION = "V(x{i}:hemt_s_nols)*-I(x{i}:L_common_source)+V(g{i})*I(xg{i}:Lg_minusLcommonsrc)+V(d{i})*I(x{i}:R_drain)"
+
+
 class LtSimConfiguration:
+    """ParGan_V4.asc: clamped inductive cell with N paralleled EPC devices.
+    HalfBridgeConfiguration (below) is the version for ParGan_V5.asc."""
+    MAX_DEVICES = 10  # HEMT branches drawn in the schematic
+    RETRY_SOLVER = None  # LTspice solver used to repeat a run that failed to converge; None = no repeat
+
+    @classmethod
+    def device_indices(cls, n_devices: int) -> list[int]:
+        """Schematic indices of the simulated devices."""
+        return list(range(1, n_devices + 1))
+
+    @classmethod
+    def device_label(cls, i: int) -> str:
+        return f'Device {i}'
+
+    @classmethod
+    def gate_edges(cls, cfg: dict, i: int) -> tuple[float, float]:
+        """Start of the turn-on and turn-off gate edges of device i that are measured and plotted."""
+        t_on = cfg[f"Vdrive_delay_{i}"] + cfg[f"T_sw_{i}"]
+        return t_on, t_on + cfg[f"tdrv_rise_{i}"] + cfg[f"D_on_{i}"] * cfg[f"T_sw_{i}"]
+
+    @classmethod
+    def check_values(cls, cfg: dict):
+        """Raises ValueError for values that this schematic cannot simulate."""
+        cls().check_hemt_models([cfg[f'dev_{i}'] for i in cls.device_indices(int(cfg['N_devices']))
+                                 if f'dev_{i}' in cfg])
+
     def __init__(self, base_config: dict = None, sim_output_folder: str = None):
         if base_config:
             self.base_cnfg_dict = base_config.copy()
@@ -16,7 +45,7 @@ class LtSimConfiguration:
         self.sim_output_folder = sim_output_folder
 
         self.N_devices = 4
-        self.TOTAL_DRAWN_DEVICES = 10
+        self.TOTAL_DRAWN_DEVICES = self.MAX_DEVICES
 
         self.config_ranges = {}
         self.perturb_params = {}
@@ -438,7 +467,7 @@ class LtSimConfiguration:
         """Traces used by the .meas commands of introduce_meas_commands. With .save active, LTspice
         only keeps saved quantities and aborts the transient if a .meas references an unsaved one."""
         traces = []
-        for i in range(1, self.N_devices + 1):
+        for i in self.device_indices(self.N_devices):
             traces += [f"V(G{i})", f"V(D{i})", f"V(S{i})", f"V(Tj{i})", f"V(X{i}:hemt_s_nols)",
                        f"I(X{i}:L_drain)", f"I(X{i}:R_drain)", f"I(X{i}:L_common_source)",
                        f"I(XG{i}:Lg_minusLcommonsrc)"]
@@ -456,6 +485,149 @@ class LtSimConfiguration:
             netlist.add_instructions(*save_cmds)
         else:
             netlist.add_instructions("*No waveforms specified for saving. All .save commands removed.")
+
+
+class HalfBridgeConfiguration(LtSimConfiguration):
+    """ParGan_V5.asc: synchronous half-bridge buck with paralleled Infineon devices.
+
+    X1..X8 are the high side (HS) and X9..X16 the low side (LS). N_devices counts both, so 4 devices are
+    X1, X2, X9 and X10. All devices of a side share one driver. The device model takes its parameters
+    (dVth) from the schematic, so no .lib copies are written.
+
+    The simulation starts at t = 0 but only the last 1.1 periods are recorded. LTspice then counts the
+    time of the waveforms and of the .meas commands from the start of the recording, which is the start
+    of a switching period. All times below are on that axis."""
+    MAX_DEVICES = 16
+    PER_SIDE = 8
+    # About one run in four fails to converge with the normal solver and the alternate one solves it, but
+    # the alternate solver is 2-3 times slower, so it is only used for the runs that failed.
+    RETRY_SOLVER = 'alt'
+    SETTLE_TIME = 80e-6  # simulated before the recording starts (rounded up to whole periods)
+    MIN_SETTLE_PERIODS = 4
+    RECORDED_PERIODS = 1.1  # the LS turn-off and the next HS turn-on lie around the end of the period
+    DRIVER_EDGE = 1e-9  # rise/fall time of the PULSE sources V1 and V3 in the schematic
+    GLOBAL_PARAMS = ('V_DC', 'Iout', 'freq', 'dutyCycle', 'tdead', 'propDelay', 'V_IN_Driver', 'R_Driver_PD', 'Tamb')
+    DEVICE_PARAMS = ('dVth', 'R_g', 'Lg_uncommon', 'L_common_source', 'R_drain', 'L_drain', 'R_source', 'L_source',
+                     'R_pcb_branch', 'Tcase')
+
+    @classmethod
+    def device_indices(cls, n_devices: int) -> list[int]:
+        per_side = n_devices // 2
+        return [*range(1, per_side + 1), *range(cls.PER_SIDE + 1, cls.PER_SIDE + per_side + 1)]
+
+    @classmethod
+    def is_high_side(cls, i: int) -> bool:
+        return i <= cls.PER_SIDE
+
+    @classmethod
+    def device_label(cls, i: int) -> str:
+        return f"Device {i} ({'HS' if cls.is_high_side(i) else 'LS'})"
+
+    @classmethod
+    def gate_edges(cls, cfg: dict, i: int) -> tuple[float, float]:
+        """Turn-on and turn-off edges of the driver input of device i, as set by the PULSE sources V1 (HS) and
+        V3 (LS). propDelay is only applied to the high side in the schematic."""
+        period, on_time = 1 / cfg['freq'], cfg['dutyCycle'] / cfg['freq']
+        if cls.is_high_side(i):
+            return cfg['propDelay'], cfg['propDelay'] + cls.DRIVER_EDGE + on_time
+        return on_time + cfg['tdead'], period - cfg['tdead'] + cls.DRIVER_EDGE
+
+    @classmethod
+    def check_values(cls, cfg: dict):
+        n = int(cfg['N_devices'])
+        if n % 2:
+            raise ValueError("N_devices must be even: half of the devices are high side and half low side")
+        missing = [k for k in cls.GLOBAL_PARAMS if k not in cfg]
+        missing += [f'{base}_{i}' for base in cls.DEVICE_PARAMS for i in cls.device_indices(n)
+                    if f'{base}_{i}' not in cfg]
+        if missing:
+            raise ValueError(f"Config has no entries for: {', '.join(missing[:5])}{'...' if len(missing) > 5 else ''}")
+        if cfg['freq'] <= 0 or not 0 < cfg['dutyCycle'] < 1:
+            raise ValueError("freq must be above 0 and dutyCycle between 0 and 1")
+        if cfg['Iout'] <= 0:
+            raise ValueError("Iout must be above 0: it sets the load resistance")
+        t_on, t_off = cls.gate_edges(cfg, cls.PER_SIDE + 1)
+        if cfg['tdead'] < 0 or t_off - t_on <= cls.DRIVER_EDGE:
+            raise ValueError("tdead must be at least 0 and leave some on-time for the low side")
+
+    @classmethod
+    def defaults_from_schematic(cls, asc_path, n_devices: int) -> dict:
+        """Base config with the .param values drawn in the schematic."""
+        text = Path(asc_path).read_text(encoding='cp1252')
+        drawn = {}
+        for name, value in re.findall(r'\.param\s+(\w+)\s*=\s*([^\s\\{]+)', text, re.IGNORECASE):
+            number = re.match(r'[-+]?[\d.]+(?:e[-+]?\d+)?(?:meg|[fpnuµmkg])?', value, re.IGNORECASE)  # drops the A of '20A'
+            if number:
+                drawn[name] = float(base_editor.scan_eng(number.group(0)))
+        cfg = {'N_devices': n_devices}
+        names = [*cls.GLOBAL_PARAMS, *(f'{base}_{i}' for base in cls.DEVICE_PARAMS
+                                       for i in cls.device_indices(n_devices))]
+        for name in names:
+            if name not in drawn:
+                raise ValueError(f"{Path(asc_path).name} has no .param {name}")
+            cfg[name] = int(drawn[name]) if drawn[name].is_integer() else drawn[name]
+        return cfg
+
+    def reset_and_trim_netlist(self, new_cnfg: dict, netlist, sim_index: int):
+        netlist.reset_netlist()
+        kept = self.device_indices(self.N_devices)
+        for i in range(1, self.MAX_DEVICES + 1):
+            if i not in kept:
+                netlist.remove_component(f'X{i}')
+                netlist.remove_component(f'XG{i}')
+                # Branch resistors: R1..R8 on the HS and R13..R20 on the LS (R9..R12 belong to the drivers)
+                netlist.remove_component(f'R{i if self.is_high_side(i) else i + 4}')
+
+    def update_netlist_params(self, new_cnfg: dict, netlist):
+        freq = new_cnfg['freq']
+        # The small margin keeps 80 µs x 50 kHz at 4 periods in spite of float rounding
+        periods = max(self.MIN_SETTLE_PERIODS, int(np.ceil(self.SETTLE_TIME * freq - 1e-6)))
+        start, stop = periods / freq, (periods + self.RECORDED_PERIODS) / freq
+        netlist.add_instruction(f".tran 0 {stop * 1e6:.9g}u {start * 1e6:.9g}u 1n")
+        for k, v in sorted(new_cnfg.items()):
+            netlist.set_parameter(k, v)
+
+    def introduce_meas_commands(self, new_cnfg: dict, netlist):
+        netlist.remove_Xinstruction(search_pattern='.meas')
+        period = 1 / new_cnfg['freq']
+        devices = self.device_indices(self.N_devices)
+
+        def window(start, end):
+            return f"FROM {start * 1e6:.9g}u TO {min(end, (self.RECORDED_PERIODS - 0.01) * period) * 1e6:.9g}u"
+
+        for i in devices:
+            t_on, t_off = self.gate_edges(new_cnfg, i)
+            on_time = t_off - t_on
+            tail = min(500e-9, 0.025 * on_time)
+            tj_tail = min(500e-9, 0.05 * period)
+            loss = LOSS_EXPRESSION.format(i=i)
+            netlist.add_instructions(
+                f".meas X{i}_rms_i RMS I(x{i}:L_drain) {window(t_on, t_off)}",
+                f".meas X{i}_E_on INTEG {loss} {window(t_on, t_on + self.DRIVER_EDGE + tail)}",
+                f".meas X{i}_E_off INTEG {loss} {window(t_off, t_off + self.DRIVER_EDGE + tail)}",
+                f".meas X{i}_E_loss INTEG {loss} {window(0, period)}",
+                f".meas X{i}_P_loss PARAM X{i}_E_loss*freq",
+                f".meas X{i}_vds_pk MAX V(D{i},X{i}:hemt_s_noLs) {window(t_off, t_off + (period - on_time) / 2)}",
+                f".meas X{i}_vgs_pk MAX V(G{i},X{i}:hemt_s_noLs) {window(t_on, t_on + on_time / 2)}",
+                f".meas X{i}_MaxTj_on MAX V(Tj{i}) {window(t_on, t_on + tj_tail)}",
+                f".meas X{i}_MaxTj_off MAX V(Tj{i}) {window(t_off, t_off + tj_tail)}",
+            )
+        # Current of each device over the mean of its own side; needs all the rms values, so it goes last
+        for i in devices:
+            side = [j for j in devices if self.is_high_side(j) == self.is_high_side(i)]
+            total = '+'.join(f'X{j}_rms_i' for j in side)
+            netlist.add_instructions(f".meas X{i}_cond_ratio PARAM X{i}_rms_i*{len(side)}/({total})")
+
+
+def configuration_for(cfg: dict) -> type[LtSimConfiguration]:
+    """Class that handles a base config: V5 configs have a dutyCycle, V4 ones a D_on_<i> per device."""
+    return HalfBridgeConfiguration if 'dutyCycle' in cfg else LtSimConfiguration
+
+
+def configuration_for_schematic(asc_path) -> type[LtSimConfiguration]:
+    text = Path(asc_path).read_text(encoding='cp1252', errors='ignore')
+    return HalfBridgeConfiguration if re.search(r'\.param\s+dutyCycle\b', text, re.IGNORECASE) else LtSimConfiguration
+
 
 # Useful for starting values of sim V3:
 

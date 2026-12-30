@@ -4,14 +4,14 @@ This file gives Claude Code (claude.ai/code) guidance for working in this reposi
 
 ## Project overview
 
-This is research code for an ESA study of **paralleled GaN HEMTs** (EPC2305) in a half-bridge/buck. It covers the whole chain: LTspice simulation of current sharing between N parallel devices, analytical and thermal models, a buck/double-pulse-test (DPT) board driven by an STM32G474, a PC GUI to control that board, and a scope waveform grabber for bench measurements.
+This is research code for an ESA study of **paralleled GaN HEMTs** (Infineon IGC033S10S1 in the current simulation, EPC2305 before) in a half-bridge/buck. It covers the whole chain: LTspice simulation of current sharing between N parallel devices, analytical and thermal models, a buck/double-pulse-test (DPT) board driven by an STM32G474, a PC GUI to control that board, and a scope waveform grabber for bench measurements.
 
 The folders are numbered and contain spaces, so always quote paths:
 
 | Folder | What it is |
 |---|---|
 | `01 Code/` | Python simulation automation (PyLTSpice/spicelib), plotting, analytical models |
-| `02 Simulations/` | LTspice schematics (`.asc`), symbols (`.asy`) and the EPC GaN model library |
+| `02 Simulations/` | LTspice schematics (`.asc`), symbols (`.asy`) and the Infineon and EPC model libraries |
 | `03 PC GUI/` | Tkinter GUI + pyserial link to the STM32 board |
 | `04 STM32 Code/` | STM32CubeIDE projects. `02 PWM and ADC/Micro_buck` is the current firmware; `01 Debug Tries` is an early scratch project |
 | `05 Oscilloscope Waveform Extractor/` | Grabs waveforms from an R&S MXO44 scope over LAN (RsInstrument) and saves them as CSV/NPZ |
@@ -40,13 +40,29 @@ python "05 Oscilloscope Waveform Extractor/RSMXO44_wfm_acquirer.py"
 # Foster thermal network fit for EPC2305 Zth(j-c); prints .param lines for LTspice
 python "01 Code/ThermalNetwork.py"
 
-# Tests (add --ltspice to also run the one that starts LTspice)
+# Tests (add --ltspice to also run the two that start LTspice)
 python -m pytest tests
 ```
 
 You build and flash the firmware in **STM32CubeIDE** (`Micro_buck.ioc`, `Micro_buck Debug.launch`). The `Debug/` build output (`.o`, `.elf`, `.map`, makefiles) is committed. Don't edit those files by hand.
 
-## Simulated circuit (`ParGan_V4.asc`)
+## Two schematics: V5 (default) and V4
+
+`ParGan_V5.asc` (Infineon, half-bridge buck) is what the tool is mainly used for. `ParGan_V4.asc` (EPC) is kept working but is secondary. Everything that differs is a method of the config class in `SimConfiguration.py`: `LtSimConfiguration` (V4) or its subclass `HalfBridgeConfiguration` (V5). `configuration_for(cfg)` picks it by the config's keys (`dutyCycle` = V5) and `configuration_for_schematic(path)` by the schematic's `.param dutyCycle`. `run_study` refuses a config that belongs to the other schematic. Never assume devices are `1..N`: use `SimWorkflow.device_indices(cfg)`.
+
+### `ParGan_V5.asc`
+
+- `X1..X8` = high side, `X9..X16` = low side; `N_devices` counts both and must be even (4 devices = 1, 2, 9, 10). Branch resistors are `R1..R8` and `R13..R20` (LS device *i* has `R{i+4}`). `R9..R12` belong to the drivers, so don't trim them.
+- Cells: `hemt_cell_V3`, `gate_cell_V2`, `SimpleThermalNetwork` (`Tcase_<i>` sources) and `ComplexThermalNetwork` (`X17`, not connected), all in `00 ComonLibs`. LTspice finds cells by name there, so a changed cell needs a new name or V4 breaks.
+- The model takes `dVth` from the schematic (p.u. of its spread: -1 min, 0 typ, +1 max), so no `.lib` copies are written.
+- Drivers `V1` (HS) and `V3` (LS) are drawn with expressions, so only `.param` values are set. `propDelay` is applied to the HS only. `HalfBridgeConfiguration.gate_edges` mirrors those `PULSE` sources: change them together.
+- `.tran 0 stop start 1n` records 1.1 periods after at least 80 µs and 4 whole periods. With a start time, LTspice's `.meas` times **and** the `.raw` time axis count from the start of the recording, so every V5 time is relative to it.
+- The output is not fully settled after 80 µs: `C1` has a fixed `ic=24` and `L1` starts at 0 A. At the default operating point `V(out)` is 18.4 V in the recorded period and settles at 22.8 V. At `V_DC` = 80 V the inductor averages 26.8 A in the recorded period and 16.7 A 100 µs later.
+- `R_drain` is 100 mΩ in most V5 configs (30 times the device's Rds(on)), which hides conduction mismatch: `cond_ratio` stays within 1% of 1.
+- **Convergence.** With the original `.options` (`noopiter`, `gmin=1e-9`, `cshunt`) no run got past t = 0 in LTspice 24.1.6; they were removed. About a quarter of the runs still fail with the normal solver, at random. `_run_study` repeats failed runs (not timeouts) once with `RETRY_SOLVER = 'alt'`, after the rest of the batch; it solved every one so far. The first attempts are not reported as failed.
+- `.meas` lines are those of V4 plus `E_loss` (one period) and `P_loss`; `cond_ratio` is relative to the mean `rms_i` of the device's own side. The `p_loss_<i>` waveform uses the same expression as `E_on`.
+
+### `ParGan_V4.asc`
 
 - Clamped inductive switching cell: `V_DC` (through `Rin`, 1 µΩ) feeds a constant current source `I_DC` (the inductor), which freewheels through the ideal diode `RecirDiode` (`.model ID D(Ron=1, Roff=1G, Vfwd=0)`). There is no high-side GaN: the N paralleled devices are the only switches.
 - Branch *i*: `X{i}` = `hemt_cell_V2` (R/L drain, R/L source, `L_common_source`, EPC model `U1` with `Value={dev}`, `Temp={Q_Tj}`), `XG{i}` = `gate_cell_V1` (`Rdriver`, `Rg_ext`, `Lg_minusLcommonsrc`), `Vgdrv{i}` (pulse driver), `R{i}` (`R_pcb_branch_i`), `R_{i-1}{i}` (drain-bus link, drawn as 0 Ω), and `XT{i}` = `ThermalNetwork_EPC2305` fed by the loss source `B{i}`.
@@ -55,6 +71,8 @@ You build and flash the firmware in **STM32CubeIDE** (`Micro_buck.ioc`, `Micro_b
 - `ThermalNetwork_EPC2305.asc` holds the `R{k}_th` / `C{k}_th` params as text, pasted from `ThermalNetwork.py`'s output. Known issue: `foster_model` fits `c` as a **time constant** τ, but the script prints `C = τ · Zth` instead of `C = τ / R`, so the LTspice stages don't have the fitted time constants. Fix both the script and the pasted params together if you touch this.
 
 ## Simulation pipeline (`01 Code`)
+
+The names and details below are those of V4; V5 follows the same steps with the differences listed above.
 
 The scripts are configured by editing them, not through a CLI. `ParallelGaN_script.py` is a thin driver over `SimWorkflow` (settings at the top: base config JSON, `SIM_TYPE`, `SWEEPS`, `PERTURBATIONS`). The flow, implemented in `SimWorkflow.run_study`:
 
@@ -91,15 +109,15 @@ Put new logic in `SimWorkflow.py`, or in `LtSimConfiguration` / `ResultPlotting`
 
 **Tab 1, Simulation.** It has five sections stacked vertically:
 
-1. **`.asc` file picker.** Defaults to `ParGan_V4.asc`.
+1. **`.asc` file picker.** Defaults to `ParGan_V5.asc`. Picking a schematic of the other kind loads its config (`default_config_path`), and loading a config of the other kind switches the schematic.
 2. **Base config editor.**
-   - The config is loaded from and saved to JSON files in `01 Code/configs/`. `base_config_4dev.json` loads at startup.
-   - **Generate** builds the script's defaults for N devices with `build_default_base_config`, reading HEMT params from the `.lib`.
-   - Fields are rebuilt from the dict's keys: global keys in one row, then a table with one row per parameter and one column per device (`split_config_keys`).
+   - The config is loaded from and saved to JSON files in `01 Code/configs/`. `ParGan_V5_4dev.json` loads at startup.
+   - **Generate** builds the script's defaults for N devices with `build_default_base_config`, reading HEMT params from the `.lib` (V4) or every value from the schematic's `.param` lines (V5).
+   - Fields are rebuilt from the dict's keys: global keys on top, then a table with one row per parameter and one column per device (`split_config_keys`).
    - Values may use engineering notation (`2.5n`). `parse_config_values` converts them back using the loaded dict's types.
 3. **Nodes to save.**
    - `scan_asc_nodes` lists `V(<net>)` for every `FLAG`, plus the known `hemt_cell` internal traces (`HEMT_CELL_TRACES`) of each `X{i}` instance.
-   - Anything indexed above N_devices is dropped, because those branches get trimmed.
+   - Anything belonging to a device that isn't simulated is dropped, because those branches get trimmed.
    - `default_saved_traces` pre-selects what the derived waveforms need.
 4. **Study type.**
    - The types are sweep, perturbation and 2-param (multiparam, all combinations).
@@ -107,7 +125,7 @@ Put new logic in `SimWorkflow.py`, or in `LtSimConfiguration` / `ResultPlotting`
    - Perturbation simulates every chosen parameter at base × (1 ± `k_perturb`), the same % for all (default 5%). The per-row tolerance (`rel` p.u. or `abs`, prefilled from `SimWorkflow.DEFAULT_TOLERANCES`, mostly guesses) only weights the results; it doesn't change the runs. Parameters with base value 0 are refused.
 5. **Run button.**
    - `run_study` runs in a worker thread. It reports `on_progress(completed, failed, total)` through a `queue.Queue` that the GUI polls with `after()`, which drives the elapsed time, the counters and the progress bar.
-   - The *Indiv. sim. Timeout [s]* field (default `SIM_TIMEOUT_S` = 30) is parsed by `parse_timeout` and passed to `run_study(timeout_s=...)`, which caps each LTspice run. The *Failed* counter turns red when it is above 0.
+   - The *Indiv. sim. Timeout [s]* field (default `SIM_TIMEOUT_S` = 300) is parsed by `parse_timeout` and passed to `run_study(timeout_s=...)`, which caps each LTspice run. The *Failed* counter turns red when it is above 0.
    - **Stop** sets the `stop_event`: no new runs are launched, the running ones finish, and the partial result is kept (`StudyResult.stopped`).
    - Tk must only be touched from the main thread. Tk variables freed by the garbage collector in the worker thread cause `RuntimeError: main thread is not in main loop`. That's why `start_run` calls `gc.collect()` and removed study rows are `clear()`ed.
 
@@ -137,7 +155,7 @@ Put new logic in `SimWorkflow.py`, or in `LtSimConfiguration` / `ResultPlotting`
 - `config_changes`
 - `meas results`: the `.meas` values.
 - `traces`: every saved node, keyed by its expression.
-- `waveforms`: `time` plus the derived per-device `i_drain_i`, `v_gs_i`, `v_ds_i`, `Tj_i`. These are built only when their source traces were saved.
+- `waveforms`: `time` plus the derived per-device `i_drain_i`, `v_gs_i`, `v_ds_i`, `Tj_i` and, in V5, `p_loss_i`. These are built only when their source traces were saved.
 
 `traces` and `waveforms` are read-only NumPy arrays, memory-mapped from one `temp/<run name>_<timestamp>.npy` per run (`_store_traces`), so large grids don't fill the RAM. `save_result` copies them into the `.pkl`. Results saved before this hold Python lists instead; plot code must accept both (`np.asarray`).
 
@@ -149,7 +167,7 @@ Failed runs are dropped.
 - At startup, `SimGUI` and `ParallelGaN_script.py` call `clean_old_temp_files`, which deletes `.raw`, `.npy` and `.lib` files in `temp/` older than `TEMP_MAX_AGE_DAYS` (14). Saved studies in `results/` are never deleted.
 - `validate_base_config` checks that every `dev_<i>` has a `.subckt` in the library, so a missing model is reported before anything runs.
 - `run_study` also `chdir`s to the repo root while it runs. That changes the CWD of the whole process.
-- Every LTspice run uses all CPU threads. `PARALLEL_SIMS = cpu_count // 4` (8 on 32 threads). At 16, runs slowed from ~3 s to over 30 s and were killed by `SIM_TIMEOUT_S`.
+- Every LTspice run uses all CPU threads. `PARALLEL_SIMS = cpu_count // 4` (8 on 32 threads). At 16, runs slowed from ~3 s to over 30 s and were killed by the 30 s timeout of the time.
 - LTspice rejects 0 Ω resistors ("Resistance must not be zero"). `build_study` and `validate_base_config` refuse them.
 
 ## Other analysis scripts
@@ -197,13 +215,13 @@ Only edit inside the `/* USER CODE BEGIN … */ … /* USER CODE END … */` blo
 
 - Run `python -m pytest tests` before committing. No test needs the board or the scope. Tests marked `ltspice` are skipped unless you pass `--ltspice`.
 - `conftest.py` puts `01 Code` and `03 PC GUI` on the path, forces the `Agg` backend, and redirects `temp/` and `results/` to a temporary folder. Its `prepare` fixture runs the real netlist steps of `run_study` without LTspice.
-- `test_config.py`: config parsing and study setup. `test_hemt_models.py`: per-device model variants. `test_netlist.py`: trimming, params, `.meas` and `.save`. `test_results.py`: results, plots and temp cleanup. `test_serial.py`: telemetry, commands and firmware limits, which it reads from `main.c`.
+- `test_config.py`: config parsing and study setup. `test_hemt_models.py`: per-device model variants. `test_netlist.py`: trimming, params, `.meas` and `.save`. `test_results.py`: results, plots and temp cleanup. `test_v5.py`: everything specific to V5, including the retry (the other simulation tests use V4). `test_serial.py`: telemetry, commands and firmware limits, which it reads from `main.c`.
 
 ## Conventions
 
 - Hard-coded settings sit at the top of each script, as constants (`V_DC`, `SCOPE_IP`, …). Change them there; don't add CLI argument parsing.
 - LTspice is auto-detected (`SimRunner(simulator=None)`). Don't hard-code a path to the LTspice executable.
-- Device indexing is 1-based everywhere (`_1 … _N`). Some plotting `skip_branches` arguments take strings like `'x3'` and others take integers. `SimWorkflow._convert_skip_branches` deals with this for the GUI.
-- Default circuit values live in `SimWorkflow.build_default_base_config` and in the JSON files in `01 Code/configs/`. `ParallelGaN_script.py` has no defaults of its own.
+- Device indexing is 1-based everywhere (`_1 … _N` in V4, HS `_1…` and LS `_9…` in V5). Some plotting `skip_branches` arguments take strings like `'x3'` and others take integers. `SimWorkflow._convert_skip_branches` deals with this for the GUI.
+- Default circuit values live in `SimWorkflow.build_default_base_config` (V4), the `.param` lines of `ParGan_V5.asc` (V5) and the JSON files in `01 Code/configs/`. `ParallelGaN_script.py` has no defaults of its own.
 - HEMT model params are stored by SPICE name (`k2_1`) but shown in the GUI and plot labels by friendly name (`Vgs_th_1`). Convert with `SimWorkflow.display_name` / `config_key` (or `ResultPlotting.friendly_name`).
 - Config values are plain SI numbers. The GUI labels show the unit from `SimWorkflow.PARAM_UNITS`. When you add a config parameter, add its unit there too.
